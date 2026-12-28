@@ -1,0 +1,134 @@
+services:
+  s3-certgen:
+    image: alpine:3.20
+    container_name: s3-certgen
+    volumes:
+      - s3-certs:/certs
+      - ./s3-certgen.sh:/s3-certgen.sh:ro
+    command: ["sh", "/s3-certgen.sh"]
+
+  s3-lab:
+    image: rustfs/rustfs:latest
+    container_name: s3-lab
+    hostname: s3-lab
+    depends_on:
+      s3-certgen:
+        condition: service_completed_successfully
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_ACCESS_KEY: lab-s3-admin
+      RUSTFS_SECRET_KEY: lab-s3-admin-secret-pass
+      RUSTFS_TLS_PATH: /opt/tls
+    volumes:
+      - s3-data:/data
+      - s3-certs:/opt/tls:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -kfsS https://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.40
+
+  s3-init:
+    image: rustfs/rc:latest
+    container_name: s3-init
+    depends_on:
+      s3-lab:
+        condition: service_healthy
+    volumes:
+      - s3-certs:/certs:ro
+      - ./s3-init.sh:/s3-init.sh:ro
+    entrypoint: ["/bin/sh", "/s3-init.sh"]
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.41
+
+  backup-central:
+    build:
+      context: ..
+      dockerfile: docker/central.Dockerfile
+    container_name: backup-central
+    hostname: backup-central
+    shm_size: 128m
+    depends_on:
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: kopia-lab-writer
+      AWS_SECRET_ACCESS_KEY: kopia-lab-writer-secret-pass
+      AWS_DEFAULT_REGION: us-east-1
+    volumes:
+      - central-backups:/data/backups
+      - central-state:/data/state
+      - s3-certs:/data/certs:ro
+      - ../src:/app/src
+      - ../templates:/app/templates
+      - ../config:/app/config
+      - ../tests:/app/tests
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.10
+
+  target-app:
+    build:
+      context: .
+      dockerfile: target-app.Dockerfile
+    container_name: target-app
+    hostname: target-app
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.21
+
+  target-db:
+    build:
+      context: .
+      dockerfile: target-db.Dockerfile
+    container_name: target-db
+    hostname: target-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: lab_pg_admin_pass
+      POSTGRES_DB: erp_db
+    volumes:
+      - target-db-data:/var/lib/postgresql/data
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.22
+
+  target-legacy:
+    build:
+      context: .
+      dockerfile: target-legacy.Dockerfile
+    container_name: target-legacy
+    hostname: target-legacy
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.23
+
+  idp-saml-lab:
+    build:
+      context: .
+      dockerfile: idp-saml.Dockerfile
+    container_name: idp-saml-lab
+    hostname: idp-saml-lab
+    networks:
+      backup-net:
+        ipv4_address: 172.28.0.30
+
+networks:
+  backup-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  central-backups:
+  central-state:
+  target-db-data:
+  s3-certs:
+  s3-data:

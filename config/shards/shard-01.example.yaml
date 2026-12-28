@@ -1,0 +1,8 @@
+shard_id: shard-01
+bucket: your-kopia-backup-lab-bucket
+prefix: shard-01
+region: us-east-1
+retention_mode: GOVERNANCE
+retention_days: 1
+aws_profile_env: AWS_PROFILE
+kopia_config_path: /data/state/kopia/shard-01.config

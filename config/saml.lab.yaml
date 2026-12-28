@@ -1,0 +1,14 @@
+idp_metadata_url: http://172.28.0.30:8080/metadata.xml
+sp_entity_id: https://backup-central.lab/saml/metadata
+acs_url: http://127.0.0.1:8000/saml/acs
+role_claim: http://schemas.microsoft.com/ws/2008/06/identity/claims/role
+groups_claim: http://schemas.microsoft.com/ws/2008/06/identity/claims/groups
+oid_claim: http://schemas.microsoft.com/identity/claims/objectidentifier
+role_mapping:
+  viewer:
+    - backup.viewer
+  operator:
+    - backup.operator
+  security_admin:
+    - backup.security_admin
+group_mapping: {}

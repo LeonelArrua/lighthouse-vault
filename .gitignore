@@ -1,0 +1,16 @@
+.env*
+*.key
+age.key
+config/hosts/*.yaml
+config/hosts/*.enc.yaml
+!config/hosts/*.example.yaml
+config/shards/*.yaml
+!config/shards/*.example.yaml
+config/saml.yaml
+data/
+__pycache__/
+.venv/
+.pytest_cache/
+*.db
+*.sqlite*
+*.egg-info/

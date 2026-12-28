@@ -1,0 +1,13 @@
+idp_metadata_url: https://login.microsoftonline.com/<TENANT_ID>/federationmetadata/2007-06/federationmetadata.xml?appid=<APP_ID>
+sp_entity_id: https://backup-central.example.local/saml/metadata
+acs_url: https://backup-central.example.local/saml/acs
+role_claim: http://schemas.microsoft.com/ws/2008/06/identity/claims/role
+groups_claim: http://schemas.microsoft.com/ws/2008/06/identity/claims/groups
+role_mapping:
+  viewer:
+    - backup.viewer
+  operator:
+    - backup.operator
+  security_admin:
+    - backup.security_admin
+group_mapping: {}
