@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lighthouse Vault</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23091318'/%3E%3Cpath d='M26 24H38L41 50H23Z' fill='%23102129' stroke='%23d4af5a' stroke-width='2.5'/%3E%3Cpolygon points='32,11 25,21 39,21' fill='%23ebd08e'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Minimal Authentication Gate -->
+  <main id="auth-gate" class="auth-gate hidden">
+    <section class="auth-card" aria-labelledby="auth-heading">
+      <div class="auth-crest-wrap">
+        <svg class="brand-crest brand-crest-lg" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+          <rect x="5" y="5" width="54" height="54" rx="4" stroke="#9b7b38" stroke-width="1.5"/>
+          <path d="M13 19L32 10L51 19" stroke="#d4af5a" stroke-width="1.5"/>
+          <polygon points="32,12 27,21 37,21" fill="#ebd08e"/>
+          <line x1="9" y1="20" x2="24" y2="20" stroke="#4fd1c5" stroke-width="1.3" opacity="0.75"/>
+          <line x1="40" y1="20" x2="55" y2="20" stroke="#4fd1c5" stroke-width="1.3" opacity="0.75"/>
+          <path d="M26 24H38L41 49H23L26 24Z" stroke="#ebd08e" stroke-width="1.7" fill="#0e1e24"/>
+          <line x1="25" y1="32" x2="39" y2="32" stroke="#d4af5a" stroke-width="1.2"/>
+          <line x1="24" y1="40" x2="40" y2="40" stroke="#d4af5a" stroke-width="1.2"/>
+          <rect x="19" y="49" width="26" height="3.5" rx="1" fill="#d4af5a"/>
+        </svg>
+      </div>
+      <h1 id="auth-heading" class="auth-title">LIGHTHOUSE VAULT</h1>
+      <div id="auth-status" class="auth-status hidden" role="alert"></div>
+      <a class="btn btn-primary auth-btn" href="/saml/login?return_to=/">Iniciar sesión</a>
+    </section>
+  </main>
+
+  <!-- Authenticated Product Application -->
+  <div id="console-app" class="app-shell hidden">
+    <a class="skip-link" href="#main-content">Saltar al contenido principal</a>
+
+    <!-- Sidebar / Responsive Top Navigation -->
+    <aside class="app-sidebar" aria-label="Barra lateral de aplicación">
+      <div class="sidebar-brand">
+        <svg class="brand-crest" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+          <rect x="5" y="5" width="54" height="54" rx="4" stroke="#9b7b38" stroke-width="1.5"/>
+          <path d="M13 19L32 10L51 19" stroke="#d4af5a" stroke-width="1.5"/>
+          <polygon points="32,12 27,21 37,21" fill="#ebd08e"/>
+          <path d="M26 24H38L41 49H23L26 24Z" stroke="#ebd08e" stroke-width="1.7" fill="#0e1e24"/>
+          <line x1="25" y1="32" x2="39" y2="32" stroke="#d4af5a" stroke-width="1.2"/>
+          <line x1="24" y1="40" x2="40" y2="40" stroke="#d4af5a" stroke-width="1.2"/>
+          <rect x="19" y="49" width="26" height="3.5" rx="1" fill="#d4af5a"/>
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">LIGHTHOUSE VAULT</span>
+          <span class="brand-state" id="session-subtitle">En línea</span>
+        </div>
+      </div>
+
+      <div class="nav-list" role="tablist" aria-label="Secciones de la consola">
+        <button type="button" id="tab-btn-overview" class="nav-item active" role="tab" data-tab="overview" aria-selected="true" aria-controls="tab-overview" tabindex="0">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Resumen</span>
+        </button>
+        <button type="button" id="tab-btn-hosts" class="nav-item" role="tab" data-tab="hosts" aria-selected="false" aria-controls="tab-hosts" tabindex="-1">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Equipos y rutas</span>
+        </button>
+        <button type="button" id="tab-btn-backups" class="nav-item" role="tab" data-tab="backups" aria-selected="false" aria-controls="tab-backups" tabindex="-1">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Copias y restauración</span>
+        </button>
+        <button type="button" id="tab-btn-logs" class="nav-item" role="tab" data-tab="logs" aria-selected="false" aria-controls="tab-logs" tabindex="-1">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Actividad y alertas</span>
+        </button>
+        <button type="button" id="tab-btn-admin" class="nav-item" role="tab" data-tab="admin" aria-selected="false" aria-controls="tab-admin" tabindex="-1">
+          <span class="nav-dot" aria-hidden="true"></span>
+          <span>Almacenamiento</span>
+        </button>
+      </div>
+
+      <div class="sidebar-user">
+        <div class="user-info">
+          <span class="user-avatar" id="operator-initials" aria-hidden="true">U</span>
+          <span class="user-email" id="operator-upn">—</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-logout">Salir</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Landmark -->
+    <main id="main-content" class="app-main" tabindex="-1">
+      <!-- TAB 1: Resumen -->
+      <section id="tab-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-overview" tabindex="0">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">Estado de protección</h1>
+            <p class="page-subtitle" id="overview-checked-at" aria-live="polite">Verificando estado de los equipos…</p>
+          </div>
+          <div class="header-controls">
+            <div class="control-pill">
+              <label for="select-max-age">Vigencia máx.</label>
+              <select id="select-max-age">
+                <option value="6">6 horas</option>
+                <option value="12">12 horas</option>
+                <option value="24" selected>24 horas</option>
+                <option value="48">48 horas</option>
+                <option value="72">72 horas</option>
+              </select>
+            </div>
+            <div class="control-pill">
+              <label for="select-auto-refresh">Auto-actualizar</label>
+              <select id="select-auto-refresh">
+                <option value="0" selected>Manual</option>
+                <option value="30">Cada 30 s</option>
+                <option value="60">Cada 1 min</option>
+              </select>
+            </div>
+            <button type="button" class="btn" id="btn-probe-fast">Actualizar datos</button>
+            <button type="button" class="btn btn-primary" id="btn-probe-live">Verificar conexión SSH</button>
+          </div>
+        </header>
+
+        <div id="fleet-banner" class="status-banner" role="status" aria-live="polite"></div>
+
+        <div class="kpi-grid" id="kpi-cards" aria-label="Indicadores generales"></div>
+
+        <section class="panel" aria-labelledby="overview-hosts-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="overview-hosts-heading" class="panel-title">Equipos protegidos y volumen respaldado</h2>
+              <p class="panel-subtitle">Estado en tiempo real, latencia de red y espacio utilizado por cada servidor.</p>
+            </div>
+          </div>
+          <div id="overview-cards" class="entity-grid" aria-busy="false"></div>
+        </section>
+      </section>
+
+      <!-- TAB 2: Equipos y rutas -->
+      <section id="tab-hosts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-hosts" tabindex="0">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">Equipos y rutas de respaldo</h1>
+            <p class="page-subtitle">Servidores registrados, directorios permitidos y carpetas incluidas en cada copia.</p>
+          </div>
+          <div class="header-controls">
+            <span class="count-pill" id="hosts-count" aria-live="polite">0 equipos</span>
+            <button type="button" class="btn" id="btn-refresh-hosts">Actualizar lista</button>
+          </div>
+        </header>
+
+        <div id="hosts-list" class="stack-list" aria-busy="false"></div>
+      </section>
+
+      <!-- TAB 3: Copias y restauración -->
+      <section id="tab-backups" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-backups" tabindex="0">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">Copias de seguridad y restauración</h1>
+            <p class="page-subtitle">Puntos de recuperación disponibles en caché local y almacenamiento inmutable en la nube.</p>
+          </div>
+          <div class="header-controls">
+            <button type="button" class="btn" id="btn-refresh-backups">Actualizar catálogo</button>
+          </div>
+        </header>
+
+        <div class="filter-bar" role="search" aria-label="Filtrar copias de seguridad">
+          <div class="filter-field">
+            <label for="backup-filter-host">Equipo</label>
+            <select id="backup-filter-host"><option value="">Todos los equipos</option></select>
+          </div>
+          <div class="filter-field">
+            <label for="backup-filter-status">Ubicación</label>
+            <select id="backup-filter-status">
+              <option value="">Todas las ubicaciones</option>
+              <option value="LOCAL_AND_CLOUD">Local y nube</option>
+              <option value="CLOUD_ONLY">Solo en la nube</option>
+              <option value="LOCAL_ONLY_PENDING_CLOUD">Pendiente de subir a nube</option>
+            </select>
+          </div>
+          <div class="filter-field filter-grow">
+            <label for="backup-filter-search">Buscar</label>
+            <input type="search" id="backup-filter-search" placeholder="Filtrar por equipo, fecha o referencia…" />
+          </div>
+        </div>
+
+        <div id="backups-list" class="stack-list" aria-busy="false"></div>
+      </section>
+
+      <!-- TAB 4: Actividad y alertas -->
+      <section id="tab-logs" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-logs" tabindex="0">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">Actividad y alertas</h1>
+            <p class="page-subtitle">Historial de respaldos ejecutados, avisos operativos y eventos de salud.</p>
+          </div>
+          <div class="header-controls">
+            <button type="button" class="btn" id="btn-refresh-logs">Actualizar actividad</button>
+          </div>
+        </header>
+
+        <div class="kpi-grid kpi-grid-compact" id="log-summary-cards" aria-label="Resumen de eventos"></div>
+
+        <div class="filter-bar" role="search" aria-label="Filtrar eventos y alertas">
+          <div class="filter-field">
+            <label for="log-filter-host">Equipo</label>
+            <select id="log-filter-host"><option value="">Todos los equipos</option></select>
+          </div>
+          <div class="filter-field">
+            <label for="log-filter-level">Tipo</label>
+            <select id="log-filter-level">
+              <option value="">Todos los niveles</option>
+              <option value="INFO">Información</option>
+              <option value="WARNING">Advertencias</option>
+              <option value="ERROR">Errores</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="log-filter-limit">Cantidad</label>
+            <select id="log-filter-limit">
+              <option value="25">Últimos 25</option>
+              <option value="50" selected>Últimos 50</option>
+              <option value="100">Últimos 100</option>
+              <option value="200">Últimos 200</option>
+            </select>
+          </div>
+          <div class="filter-field filter-grow">
+            <label for="log-filter-search">Buscar</label>
+            <input type="search" id="log-filter-search" placeholder="Buscar en los mensajes…" />
+          </div>
+        </div>
+
+        <div id="logs-list" class="timeline-list" aria-busy="false"></div>
+      </section>
+
+      <!-- TAB 5: Almacenamiento y auditoría -->
+      <section id="tab-admin" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-admin" tabindex="0">
+        <header class="page-header">
+          <div>
+            <h1 class="page-title">Almacenamiento inmutable</h1>
+            <p class="page-subtitle">Repositorios configurados, políticas de retención y mantenimiento.</p>
+          </div>
+          <div class="header-controls">
+            <button type="button" class="btn" id="btn-refresh-admin">Actualizar</button>
+          </div>
+        </header>
+
+        <section class="panel" aria-labelledby="shards-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="shards-heading" class="panel-title">Repositorios de almacenamiento</h2>
+              <p class="panel-subtitle">Destinos en la nube con bloqueo de objetos contra borrado o alteración.</p>
+            </div>
+          </div>
+          <div id="shards-list" class="stack-list" aria-busy="false"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="maint-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="maint-heading" class="panel-title">Historial de mantenimiento</h2>
+              <p class="panel-subtitle">Tareas de compactación y extensión de bloqueos de retención.</p>
+            </div>
+          </div>
+          <div id="maintenance-list" class="stack-list"></div>
+        </section>
+
+        <section id="audit-section" class="panel hidden" aria-labelledby="audit-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="audit-heading" class="panel-title">Registro de auditoría</h2>
+              <p class="panel-subtitle">Trazabilidad de accesos, restauraciones y cambios de configuración.</p>
+            </div>
+          </div>
+          <div id="audit-list" class="timeline-list"></div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Configurar rutas -->
+  <dialog id="modal-targets" class="modal" aria-labelledby="modal-targets-title">
+    <form id="form-targets" class="modal-box" method="dialog" novalidate>
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-targets-title" class="modal-title">Configurar rutas de respaldo</h2>
+          <p class="modal-subtitle">Equipo: <strong id="targets-host-label">—</strong></p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-targets">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <span id="targets-roots-label" class="field-label">Directorios raíz autorizados en el servidor</span>
+          <div id="targets-allowed-roots" class="chips-box" role="group" aria-labelledby="targets-roots-label"></div>
+          <span id="targets-roots-hint" class="field-hint">Por seguridad, solo se pueden respaldar carpetas dentro de estos directorios.</span>
+        </div>
+        <div class="field">
+          <label for="targets-paths">Carpetas a respaldar (una ruta absoluta por línea)</label>
+          <textarea id="targets-paths" rows="4" required aria-describedby="targets-roots-hint targets-error"></textarea>
+        </div>
+        <div class="field">
+          <label for="targets-excludes">Exclusiones opcionales (un patrón por línea)</label>
+          <textarea id="targets-excludes" rows="3" placeholder="*.log&#10;*.tmp" aria-describedby="targets-excludes-hint targets-error"></textarea>
+          <span id="targets-excludes-hint" class="field-hint">Ejemplo: <code>*.tmp</code> o <code>*.log</code>. No deben iniciar con guion.</span>
+        </div>
+        <div id="targets-error" class="alert-box alert-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-targets">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="btn-save-targets">Guardar cambios</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Restaurar archivos -->
+  <dialog id="modal-restore" class="modal" aria-labelledby="modal-restore-title">
+    <form id="form-restore" class="modal-box" method="dialog" novalidate>
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-restore-title" class="modal-title">Restaurar archivo o carpeta</h2>
+          <p class="modal-subtitle">Copia seleccionada: <strong id="restore-backup-label">—</strong></p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-restore">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="restore-subpath">Ruta interna a recuperar</label>
+          <input type="text" id="restore-subpath" placeholder="files/srv/app/uploads/factura-001.txt" required aria-describedby="restore-subpath-hint restore-error" />
+          <span id="restore-subpath-hint" class="field-hint">Usá el prefijo <code>files/</code> para archivos del sistema o <code>db/</code> para volcados de bases de datos.</span>
+        </div>
+        <div class="field">
+          <label for="restore-outdir">Carpeta de destino en el servidor central</label>
+          <input type="text" id="restore-outdir" value="/tmp/api-restore" required aria-describedby="restore-outdir-hint restore-error" />
+          <span id="restore-outdir-hint" class="field-hint">Debe ubicarse dentro de un directorio de restauración autorizado (ej. <code>/tmp/...</code>).</span>
+        </div>
+        <div id="restore-result" class="alert-box alert-success hidden" role="status" aria-live="polite"></div>
+        <div id="restore-error" class="alert-box alert-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-restore">Cerrar</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-restore">Iniciar restauración</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Liberar espacio local -->
+  <dialog id="modal-prune" class="modal" aria-labelledby="modal-prune-title">
+    <form id="form-prune" class="modal-box" method="dialog" novalidate>
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-prune-title" class="modal-title">Liberar espacio en caché local</h2>
+          <p class="modal-subtitle">Equipo: <strong id="prune-host-label">—</strong></p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-prune">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <p id="prune-desc" class="modal-copy">
+          Esta acción elimina las copias antiguas guardadas en el disco local del servidor central. Las copias en la nube permanecen intactas e inmutables.
+        </p>
+        <div class="field">
+          <label for="prune-keep-last">Cantidad de copias recientes a conservar en disco local</label>
+          <input type="number" id="prune-keep-last" min="0" max="1000" value="1" required aria-describedby="prune-desc prune-error" />
+        </div>
+        <div id="prune-result" class="alert-box alert-success hidden" role="status" aria-live="polite"></div>
+        <div id="prune-error" class="alert-box alert-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-prune">Cerrar</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-prune">Aplicar limpieza</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast-container" class="toast-container" role="region" aria-label="Notificaciones" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

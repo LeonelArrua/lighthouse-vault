@@ -22,6 +22,7 @@ from backup_core.config import (
     AppSettings,
     DbTargetConfig,
     load_shard_config,
+    validate_identifier,
 )
 from backup_core.alerts import log_event, read_recent_logs, send_alert
 from backup_core.collector import collect_host_backup
@@ -285,6 +286,9 @@ def add_host_cmd(
     key_type: Literal["ed25519", "rsa4096"] = typer.Option("ed25519", "--key-type"),
 ) -> None:
     """Register a new host, generate exclusive SSH key, encrypt config, and emit onboard script."""
+    validate_identifier(host_id, "host_id")
+    validate_identifier(group_id, "group_id")
+    validate_identifier(shard_id, "shard_id")
     settings = AppSettings()
     catalog = CatalogDB(settings.db_path)
     roots = [r.strip() for r in allowed_roots.split(",") if r.strip()]

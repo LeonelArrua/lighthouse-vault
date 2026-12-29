@@ -1,14 +1,16 @@
-"""FastAPI application with SAML SSO endpoints and RBAC-protected backup operations."""
+"""FastAPI headless control plane API with SAML SSO, RBAC, CSRF/header guards, and audit logging."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from backup_core.alerts import log_event, read_recent_logs
 from backup_core.api.rbac import (
     SESSION_COOKIE_NAME,
     SessionUser,
@@ -19,18 +21,22 @@ from backup_core.api.rbac import (
 )
 from backup_core.api.saml import make_saml_auth, process_acs_response
 from backup_core.catalog import CatalogDB
-from backup_core.cli import fetch_backup_subpath
+from backup_core.cli import execute_host_backup, fetch_backup_subpath
 from backup_core.config import (
     AppSettings,
     SamlConfig,
     load_saml_config,
     load_shard_config,
+    validate_identifier,
     validate_paths_within_roots,
+    validate_production_settings,
 )
-from backup_core.alerts import read_recent_logs
-from backup_core.health import check_all_hosts_health
+from backup_core.health import check_all_hosts_health, probe_host_health
 from backup_core.kopia_driver import KopiaDriver
+from backup_core.local_store import build_local_store
 from backup_core.secrets import decrypt_host_config, encrypt_host_config
+
+STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 class UpdateTargetsRequest(BaseModel):
@@ -43,270 +49,126 @@ class FetchBackupRequest(BaseModel):
     out_dir: str = Field(default="/tmp/api-restore")
 
 
+class PruneLocalRequest(BaseModel):
+    keep_last: int = Field(default=1, ge=0, le=1000)
+
+
+def _is_safe_relative_redirect(target: str) -> bool:
+    if not target or not target.startswith("/") or target.startswith("//"):
+        return False
+    if "\\" in target or any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+        return False
+    return True
+
+
+def _validate_id_or_400(value: str, label: str) -> str:
+    try:
+        return validate_identifier(value, label=label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_restore_subpath(subpath: str) -> str:
+    if not subpath or any(ord(ch) < 32 or ord(ch) == 127 for ch in subpath):
+        raise HTTPException(status_code=400, detail="Invalid restore subpath")
+    if "\\" in subpath:
+        raise HTTPException(status_code=400, detail="Backslashes are not allowed in subpath")
+    parts = [p for p in subpath.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise HTTPException(status_code=400, detail="Invalid path traversal in restore subpath")
+    return "/".join(parts)
+
+
+def _validate_restore_out_dir(raw_out_dir: str, cfg: AppSettings) -> Path:
+    if not raw_out_dir or not raw_out_dir.startswith("/"):
+        raise HTTPException(status_code=400, detail="out_dir must be an absolute path")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_out_dir) or "\\" in raw_out_dir:
+        raise HTTPException(status_code=400, detail="Invalid characters in out_dir")
+    resolved = Path(raw_out_dir).resolve(strict=False)
+    allowed = [Path(r).resolve(strict=False) for r in cfg.restore_allowed_roots]
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        raise HTTPException(
+            status_code=400,
+            detail="out_dir is outside permitted restore directories",
+        )
+    return resolved
+
+
+def _discover_shards(cfg: AppSettings) -> list[dict[str, Any]]:
+    shards_dir = cfg.config_dir / "shards"
+    if not shards_dir.exists():
+        return []
+
+    seen: set[str] = set()
+    shard_ids: list[str] = []
+    for path in sorted(shards_dir.glob("*.yaml")):
+        if path.name.endswith(".example.yaml"):
+            continue
+        shard_id = path.name.removesuffix(".lab.yaml").removesuffix(".yaml")
+        if shard_id not in seen:
+            seen.add(shard_id)
+            shard_ids.append(shard_id)
+
+    shards: list[dict[str, Any]] = []
+    for shard_id in shard_ids:
+        try:
+            sc = load_shard_config(cfg, shard_id)
+        except Exception:  # noqa: BLE001
+            continue
+        shards.append(
+            {
+                "shard_id": sc.shard_id,
+                "backend": sc.backend,
+                "bucket": sc.bucket,
+                "prefix": sc.prefix,
+                "region": sc.region,
+                "retention_mode": sc.retention_mode,
+                "retention_days": sc.retention_days,
+                "endpoint": sc.endpoint,
+            }
+        )
+    return shards
+
+
 def create_app(
     settings: AppSettings | None = None,
     saml_config: SamlConfig | None = None,
 ) -> FastAPI:
     app_settings = settings or AppSettings()
+    validate_production_settings(app_settings)
     resolved_saml = saml_config or load_saml_config(app_settings)
     catalog = CatalogDB(app_settings.db_path)
 
-    app = FastAPI(title="backup-core Control Plane API", version="0.1.0")
+    app = FastAPI(title="Lighthouse Vault Control Plane API", version="0.1.0")
     app.state.settings = app_settings
     app.state.saml_config = resolved_saml
     app.state.catalog = catalog
 
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        # CSRF Origin verification on browser state-changing /api/* requests
+        if request.method in STATE_CHANGING_METHODS and request.url.path.startswith("/api/"):
+            origin = request.headers.get("origin")
+            if origin:
+                origin_host = urlparse(origin).netloc.lower()
+                request_host = (request.headers.get("host") or request.url.netloc).lower()
+                if not origin_host or origin_host != request_host:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-origin state-changing request rejected"},
+                    )
+
+        response: Response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
-
-    @app.get("/api/health/fleet")
-    def api_fleet_health(
-        max_age_hours: float = 24.0,
-        skip_ssh: bool = False,
-        user: SessionUser = Depends(require_role("viewer")),
-        cat: CatalogDB = Depends(get_catalog_dep),
-        cfg: AppSettings = Depends(get_settings_dep),
-    ) -> dict[str, Any]:
-        summary = check_all_hosts_health(
-            cfg,
-            cat,
-            max_backup_age_hours=max_age_hours,
-            skip_ssh=skip_ssh,
-        )
-        summary["actor"] = user.upn
-        return summary
-
-    @app.get("/api/logs")
-    def api_logs(
-        limit: int = 50,
-        host_id: str | None = None,
-        level: str | None = None,
-        user: SessionUser = Depends(require_role("viewer")),
-        cfg: AppSettings = Depends(get_settings_dep),
-    ) -> dict[str, Any]:
-        return {
-            "actor": user.upn,
-            "entries": read_recent_logs(cfg, limit=limit, host_id=host_id, level=level),
-        }
-
-    @app.get("/dashboard", response_class=HTMLResponse)
-    def dashboard_page() -> str:
-        return """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>LIGHTHOUSE-VAULT // CONSOLE</title>
-  <style>
-    :root {
-      --bg: #0c0f0d;
-      --panel: #121714;
-      --border: #4a3f28;
-      --brass: #d8a64e;
-      --brass-dim: #8c6b31;
-      --green: #64e386;
-      --amber: #f0b44c;
-      --red: #ff6b61;
-      --ink: #e9e2cf;
-      --muted: #8b8673;
-    }
-    * { box-sizing: border-box; }
-    body {
-      font-family: "IBM Plex Mono", "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
-      background: var(--bg);
-      color: var(--ink);
-      margin: 0;
-      padding: 1.5rem;
-      line-height: 1.4;
-      font-size: 13px;
-    }
-    body::before {
-      content: "";
-      position: fixed;
-      inset: 0;
-      pointer-events: none;
-      background: repeating-linear-gradient(
-        to bottom,
-        rgba(0, 0, 0, 0) 0px,
-        rgba(0, 0, 0, 0) 2px,
-        rgba(0, 0, 0, 0.14) 3px
-      );
-      z-index: 999;
-    }
-    .frame {
-      max-width: 1180px;
-      margin: 0 auto;
-      border: 2px solid var(--brass-dim);
-      background: var(--panel);
-      box-shadow: 0 0 0 1px #000 inset, 0 0 28px rgba(216, 166, 78, 0.08);
-    }
-    .topbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 1rem;
-      padding: 0.9rem 1.25rem;
-      background: #171c18;
-      border-bottom: 2px solid var(--brass-dim);
-    }
-    .brand { display: flex; align-items: center; gap: 1rem; }
-    .ascii { color: var(--brass); font-size: 10px; line-height: 1.05; margin: 0; white-space: pre; }
-    h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.12em; color: var(--brass); text-transform: uppercase; }
-    .sub { color: var(--muted); font-size: 11px; margin-top: 0.2rem; }
-    .actions { display: flex; gap: 0.5rem; }
-    button, a.btn {
-      font-family: inherit;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      background: #1d221d;
-      color: var(--brass);
-      border: 1px solid var(--brass-dim);
-      padding: 0.45rem 0.85rem;
-      cursor: pointer;
-      text-decoration: none;
-    }
-    button:hover, a.btn:hover { background: var(--brass); color: #0c0f0d; }
-    .section { padding: 1.1rem 1.25rem; border-bottom: 1px solid #2b2920; }
-    .section:last-child { border-bottom: 0; }
-    .sec-title {
-      font-size: 11px;
-      letter-spacing: 0.14em;
-      color: var(--brass);
-      text-transform: uppercase;
-      margin: 0 0 0.8rem;
-    }
-    .sec-title::before { content: "■ "; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.75rem; }
-    .card {
-      border: 1px solid var(--border);
-      background: #0f1310;
-      padding: 0.75rem 0.9rem;
-    }
-    .card .label { font-size: 10px; letter-spacing: 0.1em; color: var(--muted); text-transform: uppercase; }
-    .card .val { font-size: 1.35rem; font-weight: 700; margin-top: 0.25rem; color: var(--ink); font-variant-numeric: tabular-nums; }
-    .card.ok .val { color: var(--green); }
-    .card.warn .val { color: var(--amber); }
-    .card.err .val { color: var(--red); }
-    table { width: 100%; border-collapse: collapse; border: 1px solid var(--border); background: #0f1310; }
-    th, td { padding: 0.6rem 0.75rem; text-align: left; border-bottom: 1px solid #24231c; font-size: 12px; vertical-align: middle; }
-    th { background: #171b16; color: var(--brass); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; }
-    tr:last-child td { border-bottom: 0; }
-    .led { display: inline-block; width: 8px; height: 8px; margin-right: 0.45rem; }
-    .led.HEALTHY, .led.INFO { background: var(--green); box-shadow: 0 0 6px var(--green); }
-    .led.DEGRADED, .led.WARNING { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
-    .led.DOWN, .led.ERROR { background: var(--red); box-shadow: 0 0 6px var(--red); }
-    .status-txt.HEALTHY, .status-txt.INFO { color: var(--green); }
-    .status-txt.DEGRADED, .status-txt.WARNING { color: var(--amber); }
-    .status-txt.DOWN, .status-txt.ERROR { color: var(--red); }
-    .bar-wrap { width: 120px; height: 8px; border: 1px solid var(--border); background: #090b0a; margin-top: 0.25rem; }
-    .bar { height: 100%; background: var(--brass); }
-    .muted { color: var(--muted); font-size: 11px; }
-    .footer { padding: 0.65rem 1.25rem; background: #0f1310; border-top: 1px solid #2b2920; color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; }
-  </style>
-</head>
-<body>
-  <div class="frame">
-    <div class="topbar">
-      <div class="brand">
-        <pre class="ascii">  /^\\
-  |*|
- /___\\
- [===]</pre>
-        <div>
-          <h1>LIGHTHOUSE-VAULT // TELEMETRY CONSOLE</h1>
-          <div class="sub" id="updated">Initializing probe bus…</div>
-        </div>
-      </div>
-      <div class="actions">
-        <a class="btn" href="/saml/login">SAML Login</a>
-        <button onclick="loadHealth()">[ Run Probes ]</button>
-      </div>
-    </div>
-
-    <div class="section">
-      <div class="sec-title">Fleet Summary</div>
-      <div class="cards" id="cards"></div>
-    </div>
-
-    <div class="section">
-      <div class="sec-title">Monitored Systems &amp; Backed-Up Volume</div>
-      <table>
-        <thead>
-          <tr><th>Node</th><th>State</th><th>SSH Link</th><th>Last Snapshot</th><th>Replication</th><th>Stored Data</th><th>Count</th><th>Notes</th></tr>
-        </thead>
-        <tbody id="rows"></tbody>
-      </table>
-    </div>
-
-    <div class="section">
-      <div class="sec-title">Event Log &amp; Alert Stream</div>
-      <table>
-        <thead>
-          <tr><th>Timestamp (UTC)</th><th>Level</th><th>Event</th><th>Node</th><th>Message</th></tr>
-        </thead>
-        <tbody id="logs"></tbody>
-      </table>
-    </div>
-
-    <div class="footer">
-      <span>KOPIA // SOPS-AGE // S3 OBJECT LOCK</span>
-      <span>SYS: BACKUP-CORE v0.1.0</span>
-    </div>
-  </div>
-  <script>
-    async function loadHealth() {
-      const [res, logRes] = await Promise.all([
-        fetch('/api/health/fleet'),
-        fetch('/api/logs?limit=25'),
-      ]);
-      if (!res.ok) {
-        document.getElementById('updated').textContent = 'AUTH REQUIRED — SIGN IN VIA /SAML/LOGIN (HTTP ' + res.status + ')';
-        return;
-      }
-      const d = await res.json();
-      const maxBytes = Math.max(1, ...d.hosts.map(h => h.total_backed_up_bytes || 0));
-      document.getElementById('updated').textContent = 'LAST PROBE: ' + d.checked_at;
-      document.getElementById('cards').innerHTML = `
-        <div class="card"><div class="label">Total Nodes</div><div class="val">${d.total_hosts}</div></div>
-        <div class="card ok"><div class="label">Healthy</div><div class="val">${d.healthy}</div></div>
-        <div class="card warn"><div class="label">Degraded</div><div class="val">${d.degraded}</div></div>
-        <div class="card err"><div class="label">Down</div><div class="val">${d.down}</div></div>
-        <div class="card"><div class="label">Vault Volume</div><div class="val">${d.total_backed_up_human}</div></div>
-      `;
-      document.getElementById('rows').innerHTML = d.hosts.map(h => {
-        const pct = Math.max(2, Math.round(((h.total_backed_up_bytes || 0) / maxBytes) * 100));
-        return `
-        <tr>
-          <td><strong>${h.host_id}</strong><br><span class="muted">${h.address}</span></td>
-          <td><span class="led ${h.health}"></span><span class="status-txt ${h.health}">${h.health}</span></td>
-          <td>${h.ssh_up === true ? 'UP · ' + h.ssh_latency_ms + 'ms' : (h.ssh_up === false ? 'DOWN' : 'SKIPPED')}</td>
-          <td>${h.last_backup_at ? h.last_backup_at + '<br><span class="muted">' + h.last_backup_age_hours + 'h ago</span>' : '—'}</td>
-          <td>${h.last_backup_status || '—'}</td>
-          <td><strong>${h.total_backed_up_human}</strong> <span class="muted">(${h.total_backed_up_gb} GB)</span><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div></td>
-          <td>${h.total_backups}</td>
-          <td class="muted">${h.reasons.join('; ') || 'OK'}</td>
-        </tr>`;
-      }).join('');
-      if (logRes.ok) {
-        const ld = await logRes.json();
-        document.getElementById('logs').innerHTML = ld.entries.map(e => `
-          <tr>
-            <td class="muted" style="white-space:nowrap;">${e.timestamp}</td>
-            <td><span class="led ${e.level}"></span><span class="status-txt ${e.level}">${e.level}</span></td>
-            <td>${e.event}</td>
-            <td>${e.host_id || '—'}</td>
-            <td>${e.message}</td>
-          </tr>
-        `).join('') || '<tr><td colspan="5" class="muted">No log entries recorded.</td></tr>';
-      }
-    }
-    loadHealth();
-  </script>
-</body>
-</html>"""
 
     @app.get("/saml/metadata")
     def saml_metadata(request: Request) -> Response:
@@ -319,8 +181,9 @@ def create_app(
 
     @app.get("/saml/login")
     def saml_login(request: Request, return_to: str = "/api/hosts") -> RedirectResponse:
+        safe_return = return_to if _is_safe_relative_redirect(return_to) else "/"
         auth = make_saml_auth(request, request.app.state.saml_config)
-        sso_url = auth.login(return_to=return_to)
+        sso_url = auth.login(return_to=safe_return)
         return RedirectResponse(url=sso_url, status_code=302)
 
     @app.post("/saml/acs")
@@ -328,7 +191,7 @@ def create_app(
         request: Request,
         cat: CatalogDB = Depends(get_catalog_dep),
         cfg: AppSettings = Depends(get_settings_dep),
-    ) -> JSONResponse:
+    ) -> Response:
         form = dict(await request.form())
         principal = process_acs_response(request, request.app.state.saml_config, form)
         session_user = SessionUser(upn=principal.upn, oid=principal.oid, role=principal.role)
@@ -343,22 +206,212 @@ def create_app(
             result="OK",
             detail=f"roles={principal.raw_roles}",
         )
-        resp = JSONResponse(
-            content={
-                "authenticated": True,
-                "upn": principal.upn,
-                "oid": principal.oid,
-                "role": principal.role,
-            }
-        )
+
+        accept = request.headers.get("accept", "")
+        relay = str(form.get("RelayState") or "")
+        resp: Response
+        if "text/html" in accept.lower() and _is_safe_relative_redirect(relay):
+            resp = RedirectResponse(url=relay, status_code=303)
+        else:
+            resp = JSONResponse(
+                content={
+                    "authenticated": True,
+                    "upn": principal.upn,
+                    "oid": principal.oid,
+                    "role": principal.role,
+                }
+            )
         resp.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=token,
             httponly=True,
+            secure=cfg.cookie_secure,
             samesite="lax",
             max_age=3600,
         )
         return resp
+
+    @app.get("/api/me")
+    def api_me(user: SessionUser = Depends(require_role("viewer"))) -> dict[str, str]:
+        return {"upn": user.upn, "oid": user.oid, "role": user.role}
+
+    @app.post("/api/logout")
+    def api_logout(
+        user: SessionUser = Depends(require_role("viewer")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> JSONResponse:
+        cat.record_audit(
+            actor_upn=user.upn,
+            actor_oid=user.oid,
+            role=user.role,
+            action="LOGOUT",
+            target_id=None,
+            result="OK",
+            detail="session cleared",
+        )
+        resp = JSONResponse(content={"logged_out": True})
+        resp.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            httponly=True,
+            secure=cfg.cookie_secure,
+            samesite="lax",
+        )
+        return resp
+
+    @app.get("/api/health/fleet")
+    def api_fleet_health(
+        max_age_hours: float = Query(24.0, gt=0.0, le=8760.0),
+        skip_ssh: bool = False,
+        user: SessionUser = Depends(require_role("viewer")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        summary = check_all_hosts_health(
+            cfg,
+            cat,
+            max_backup_age_hours=max_age_hours,
+            skip_ssh=skip_ssh,
+        )
+        summary["actor"] = user.upn
+        return summary
+
+    @app.post("/api/hosts/{host_id}/probe")
+    def api_probe_host(
+        host_id: str,
+        max_age_hours: float = Query(24.0, gt=0.0, le=8760.0),
+        skip_ssh: bool = False,
+        user: SessionUser = Depends(require_role("viewer")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        _ = user
+        safe_host_id = _validate_id_or_400(host_id, "host_id")
+        try:
+            res = probe_host_health(
+                cfg,
+                cat,
+                safe_host_id,
+                max_backup_age_hours=max_age_hours,
+                skip_ssh=skip_ssh,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return res.to_dict()
+
+    @app.post("/api/hosts/{host_id}/backup")
+    def api_backup_host(
+        host_id: str,
+        user: SessionUser = Depends(require_role("operator")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        safe_host_id = _validate_id_or_400(host_id, "host_id")
+        try:
+            res = execute_host_backup(cfg, cat, safe_host_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            cat.record_audit(
+                actor_upn=user.upn,
+                actor_oid=user.oid,
+                role=user.role,
+                action="RUN_BACKUP",
+                target_id=safe_host_id,
+                result="ERROR",
+                detail=str(exc),
+            )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            log_event(
+                cfg,
+                level="ERROR",
+                event="API_BACKUP_ERROR",
+                message=str(exc),
+                host_id=safe_host_id,
+            )
+            cat.record_audit(
+                actor_upn=user.upn,
+                actor_oid=user.oid,
+                role=user.role,
+                action="RUN_BACKUP",
+                target_id=safe_host_id,
+                result="ERROR",
+                detail="internal error",
+            )
+            raise HTTPException(status_code=500, detail="Internal server error") from exc
+
+        cat.record_audit(
+            actor_upn=user.upn,
+            actor_oid=user.oid,
+            role=user.role,
+            action="RUN_BACKUP",
+            target_id=safe_host_id,
+            result=str(res.get("status", "OK")),
+            detail=f"backup_id={res.get('backup_id')} bytes={res.get('size_bytes')}",
+        )
+        return res
+
+    @app.post("/api/hosts/{host_id}/prune")
+    def api_prune_host(
+        host_id: str,
+        body: PruneLocalRequest,
+        user: SessionUser = Depends(require_role("operator")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        safe_host_id = _validate_id_or_400(host_id, "host_id")
+        row = cat.get_host(safe_host_id)
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Host not found: {safe_host_id}")
+
+        store = build_local_store(cfg)
+        local_rows = cat.list_local_backups_for_host(safe_host_id)
+        to_prune = local_rows[body.keep_last :]
+        pruned_ids: list[str] = []
+        for snap_row in to_prune:
+            snap_id = snap_row["local_snapshot_id"]
+            if snap_id:
+                store.delete_snapshot(safe_host_id, snap_id)
+            cat.mark_backup_cloud_only(snap_row["backup_id"])
+            pruned_ids.append(snap_row["backup_id"])
+
+        cat.record_audit(
+            actor_upn=user.upn,
+            actor_oid=user.oid,
+            role=user.role,
+            action="PRUNE_LOCAL",
+            target_id=safe_host_id,
+            result="OK",
+            detail=f"keep_last={body.keep_last} pruned={len(pruned_ids)}",
+        )
+        return {"host_id": safe_host_id, "pruned_to_cloud_only": pruned_ids}
+
+    @app.get("/api/logs")
+    def api_logs(
+        limit: int = Query(50, ge=1, le=500),
+        host_id: str | None = None,
+        level: str | None = None,
+        user: SessionUser = Depends(require_role("viewer")),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        safe_host_id = _validate_id_or_400(host_id, "host_id") if host_id else None
+        return {
+            "actor": user.upn,
+            "entries": read_recent_logs(cfg, limit=limit, host_id=safe_host_id, level=level),
+        }
+
+    @app.get("/api/shards")
+    def api_shards(
+        user: SessionUser = Depends(require_role("viewer")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        return {
+            "actor": user.upn,
+            "shards": _discover_shards(cfg),
+            "maintenance_runs": cat.list_maintenance(limit=30),
+        }
 
     @app.get("/api/hosts")
     def list_hosts(
@@ -400,7 +453,8 @@ def create_app(
         user: SessionUser = Depends(require_role("viewer")),
         cat: CatalogDB = Depends(get_catalog_dep),
     ) -> dict[str, Any]:
-        return {"actor": user.upn, "backups": cat.list_backups(host_id=host_id)}
+        safe_host_id = _validate_id_or_400(host_id, "host_id") if host_id else None
+        return {"actor": user.upn, "backups": cat.list_backups(host_id=safe_host_id)}
 
     @app.put("/api/hosts/{host_id}/targets")
     def update_host_targets(
@@ -410,9 +464,10 @@ def create_app(
         cat: CatalogDB = Depends(get_catalog_dep),
         cfg: AppSettings = Depends(get_settings_dep),
     ) -> dict[str, Any]:
-        row = cat.get_host(host_id)
+        safe_host_id = _validate_id_or_400(host_id, "host_id")
+        row = cat.get_host(safe_host_id)
         if not row:
-            raise HTTPException(status_code=404, detail=f"Host not found: {host_id}")
+            raise HTTPException(status_code=404, detail=f"Host not found: {safe_host_id}")
 
         enc_path = Path(row["config_enc_path"])
         host_cfg = decrypt_host_config(enc_path, cfg.age_key_path)
@@ -424,15 +479,19 @@ def create_app(
                 actor_oid=user.oid,
                 role=user.role,
                 action="UPDATE_TARGETS",
-                target_id=host_id,
+                target_id=safe_host_id,
                 result="REJECTED_INVALID_PATH",
                 detail=str(exc),
             )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        host_cfg.paths = validated_paths
         if body.excludes is not None:
+            for pattern in body.excludes:
+                if not pattern or pattern.startswith("-") or "\n" in pattern or "\r" in pattern:
+                    raise HTTPException(status_code=400, detail=f"Invalid exclude pattern: {pattern!r}")
             host_cfg.excludes = body.excludes
+
+        host_cfg.paths = validated_paths
         encrypt_host_config(host_cfg, enc_path, cfg.age_key_path)
 
         cat.record_audit(
@@ -440,12 +499,12 @@ def create_app(
             actor_oid=user.oid,
             role=user.role,
             action="UPDATE_TARGETS",
-            target_id=host_id,
+            target_id=safe_host_id,
             result="OK",
             detail=f"paths={host_cfg.paths}",
         )
         return {
-            "host_id": host_id,
+            "host_id": safe_host_id,
             "paths": host_cfg.paths,
             "excludes": host_cfg.excludes,
             "updated_by": user.upn,
@@ -459,34 +518,44 @@ def create_app(
         cat: CatalogDB = Depends(get_catalog_dep),
         cfg: AppSettings = Depends(get_settings_dep),
     ) -> dict[str, Any]:
+        safe_backup_id = _validate_id_or_400(backup_id, "backup_id")
+        safe_subpath = _validate_restore_subpath(body.subpath)
+        safe_out_dir = _validate_restore_out_dir(body.out_dir, cfg)
         try:
             source, dest = fetch_backup_subpath(
-                cfg, cat, backup_id, body.subpath, Path(body.out_dir)
+                cfg, cat, safe_backup_id, safe_subpath, safe_out_dir
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
+            log_event(
+                cfg,
+                level="ERROR",
+                event="API_FETCH_ERROR",
+                message=str(exc),
+                backup_id=safe_backup_id,
+            )
             cat.record_audit(
                 actor_upn=user.upn,
                 actor_oid=user.oid,
                 role=user.role,
                 action="FETCH_BACKUP",
-                target_id=backup_id,
+                target_id=safe_backup_id,
                 result="ERROR",
-                detail=str(exc),
+                detail="restore failed",
             )
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            raise HTTPException(status_code=500, detail="Restore failed") from exc
 
         cat.record_audit(
             actor_upn=user.upn,
             actor_oid=user.oid,
             role=user.role,
             action="FETCH_BACKUP",
-            target_id=backup_id,
+            target_id=safe_backup_id,
             result="OK",
-            detail=f"source={source} subpath={body.subpath}",
+            detail=f"source={source} subpath={safe_subpath}",
         )
-        return {"backup_id": backup_id, "source": source, "restored_to": str(dest)}
+        return {"backup_id": safe_backup_id, "source": source, "restored_to": str(dest)}
 
     @app.post("/api/shards/{shard_id}/maintenance")
     def api_run_maintenance(
@@ -495,23 +564,27 @@ def create_app(
         cat: CatalogDB = Depends(get_catalog_dep),
         cfg: AppSettings = Depends(get_settings_dep),
     ) -> dict[str, Any]:
-        shard_cfg = load_shard_config(cfg, shard_id)
+        safe_shard_id = _validate_id_or_400(shard_id, "shard_id")
+        try:
+            shard_cfg = load_shard_config(cfg, safe_shard_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         out = KopiaDriver().run_maintenance(shard_cfg)
-        cat.record_maintenance(shard_id, "OK", out)
+        cat.record_maintenance(safe_shard_id, "OK", out)
         cat.record_audit(
             actor_upn=user.upn,
             actor_oid=user.oid,
             role=user.role,
             action="RUN_MAINTENANCE",
-            target_id=shard_id,
+            target_id=safe_shard_id,
             result="OK",
             detail="kopia maintenance run --full",
         )
-        return {"shard_id": shard_id, "status": "OK", "output": out}
+        return {"shard_id": safe_shard_id, "status": "OK", "output": out}
 
     @app.get("/api/audit")
     def api_list_audit(
-        limit: int = 100,
+        limit: int = Query(100, ge=1, le=500),
         user: SessionUser = Depends(require_role("security_admin")),
         cat: CatalogDB = Depends(get_catalog_dep),
     ) -> dict[str, Any]:

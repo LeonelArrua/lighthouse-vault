@@ -62,6 +62,8 @@ def collect_host_backup(
             elif link_dest is not None and (link_dest / "files").is_dir():
                 cmd.append(f"--link-dest={link_dest / 'files'}")
             for pattern in host.excludes:
+                if not pattern or pattern.startswith("-") or "\n" in pattern or "\r" in pattern:
+                    raise ValueError(f"Unsafe exclude pattern for {host.host_id}: {pattern!r}")
                 cmd.append(f"--exclude={pattern}")
             cmd.extend(["-e", ssh_cmd, f"backup-svc@{host.address}:{remote_path}", f"{files_dir}/"])
 

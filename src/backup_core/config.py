@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -9,12 +10,25 @@ import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_DEV_SESSION_SECRET = "lab-dev-session-secret-change-in-prod"
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_identifier(value: str, label: str = "identifier") -> str:
+    """Restrict IDs (host_id, shard_id, group_id) to safe characters without traversal or flags."""
+    if not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(
+            f"Invalid {label}: {value!r} (allowed: A-Z, a-z, 0-9, '.', '_', '-', max 64 chars)"
+        )
+    return value
+
 
 class AppSettings(BaseSettings):
     """Global orchestrator settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(env_prefix="BACKUP_CORE_", extra="ignore")
 
+    environment: Literal["lab", "production"] = "lab"
     state_dir: Path = Path("/data/state")
     backups_dir: Path = Path("/data/backups")
     config_dir: Path = Path("/app/config")
@@ -26,7 +40,22 @@ class AppSettings(BaseSettings):
     zfs_pool_root: str = "tank/backups"
     max_concurrent_jobs: int = 4
     max_per_group: int = 2
-    session_secret: str = "lab-dev-session-secret-change-in-prod"
+    session_secret: str = DEFAULT_DEV_SESSION_SECRET
+    cookie_secure: bool = False
+    restore_allowed_roots: list[Path] = Field(default_factory=lambda: [Path("/tmp")])
+    saml_config_path: Path | None = None
+
+
+def validate_production_settings(settings: AppSettings) -> None:
+    """Enforce mandatory security controls when BACKUP_CORE_ENVIRONMENT=production."""
+    if settings.environment != "production":
+        return
+    if settings.session_secret == DEFAULT_DEV_SESSION_SECRET or len(settings.session_secret) < 32:
+        raise ValueError(
+            "Production requires BACKUP_CORE_SESSION_SECRET to be set to a random string of at least 32 characters"
+        )
+    if not settings.cookie_secure:
+        raise ValueError("Production requires BACKUP_CORE_COOKIE_SECURE=true (HTTPS only)")
 
 
 class ShardConfig(BaseModel):
@@ -135,7 +164,12 @@ def load_shard_config(settings: AppSettings, shard_id: str) -> ShardConfig:
 
 
 def load_saml_config(settings: AppSettings) -> SamlConfig:
-    """Load SAML config from config/saml.yaml (falls back to saml.lab.yaml if present)."""
+    """Load SAML config from explicit path, config/saml.yaml, or saml.lab.yaml fallback."""
+    if settings.saml_config_path is not None:
+        if not settings.saml_config_path.exists():
+            raise FileNotFoundError(f"SAML config not found: {settings.saml_config_path}")
+        data = yaml.safe_load(settings.saml_config_path.read_text(encoding="utf-8"))
+        return SamlConfig.model_validate(data)
     saml_file = settings.config_dir / "saml.yaml"
     if not saml_file.exists():
         lab_file = settings.config_dir / "saml.lab.yaml"

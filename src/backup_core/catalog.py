@@ -267,6 +267,13 @@ class CatalogDB:
                 (shard_id, status, output, utc_now_iso()),
             )
 
+    def list_maintenance(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM maintenance_runs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def record_audit(
         self,
         *,
