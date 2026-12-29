@@ -37,6 +37,15 @@ def _dir_size_bytes(root: Path) -> int:
     return total
 
 
+DEFAULT_SENSITIVE_EXCLUDES: tuple[str, ...] = (
+    ".ssh/",
+    "shadow",
+    "shadow-*",
+    "gshadow",
+    "gshadow-*",
+)
+
+
 def collect_host_backup(
     settings: AppSettings,
     store: LocalSnapshotStore,
@@ -61,6 +70,8 @@ def collect_host_backup(
                 cmd.append("--inplace")
             elif link_dest is not None and (link_dest / "files").is_dir():
                 cmd.append(f"--link-dest={link_dest / 'files'}")
+            for pattern in DEFAULT_SENSITIVE_EXCLUDES:
+                cmd.append(f"--exclude={pattern}")
             for pattern in host.excludes:
                 if not pattern or pattern.startswith("-") or "\n" in pattern or "\r" in pattern:
                     raise ValueError(f"Unsafe exclude pattern for {host.host_id}: {pattern!r}")

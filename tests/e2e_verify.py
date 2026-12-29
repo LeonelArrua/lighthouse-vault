@@ -53,6 +53,20 @@ def _max_overlap(intervals: list[tuple[float, float]]) -> int:
     return best
 
 
+def _wait_api_job(client: httpx.Client, job_id: str, timeout_s: float = 120.0) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/jobs/{job_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        if body["status"] == "SUCCEEDED":
+            return body
+        if body["status"] == "FAILED":
+            raise AssertionError(f"Job {job_id} failed: {body}")
+        time.sleep(0.25)
+    raise AssertionError(f"Timed out waiting for job {job_id}")
+
+
 def _saml_login_client(base_url: str, user_upn: str) -> tuple[httpx.Client, dict[str, object]]:
     client = httpx.Client(base_url=base_url, follow_redirects=False, timeout=15.0)
     login_resp = client.get("/saml/login")
@@ -282,8 +296,18 @@ def test_scenario_4_s3_object_lock_and_iam() -> None:
         assert admin_exc.value.response["Error"]["Code"] == "AccessDenied"
 
     # 4. Kopia full maintenance succeeds cleanly against S3 Object Lock
-    maint_out = KopiaDriver().run_maintenance(shard_cfg)
+    driver = KopiaDriver()
+    maint_out = driver.run_maintenance(shard_cfg)
     assert maint_out is not None
+
+    # 5. Kopia snapshots for target-app share a single stable override-source
+    snaps = driver.list_snapshots(shard_cfg)
+    app_sources = {
+        (s.get("source", {}).get("userName"), s.get("source", {}).get("host"), s.get("source", {}).get("path"))
+        for s in snaps
+        if s.get("source", {}).get("host") == "target-app"
+    }
+    assert app_sources == {("backup-core", "target-app", "/")}, app_sources
 
 
 def test_scenario_5_legacy_alpine_without_python() -> None:
@@ -387,7 +411,9 @@ def test_scenario_8_entra_saml_rbac_and_audit() -> None:
                 f"/api/backups/{latest_legacy_id}/fetch",
                 json={"subpath": "files/srv/legacy/contabilidad-2019.csv", "out_dir": tmp},
             )
-            assert fetch_resp.status_code == 200
+            assert fetch_resp.status_code == 202, fetch_resp.text
+            fetch_job = _wait_api_job(op_client, str(fetch_resp.json()["job_id"]))
+            assert fetch_job["status"] == "SUCCEEDED"
 
         assert op_client.post("/api/shards/shard-01/maintenance").status_code == 403
         assert op_client.get("/api/audit").status_code == 403
@@ -395,7 +421,9 @@ def test_scenario_8_entra_saml_rbac_and_audit() -> None:
         admin_client, admin_info = _saml_login_client(base_url, "secadmin@lab.local")
         assert admin_info["role"] == "security_admin"
         maint_resp = admin_client.post("/api/shards/shard-01/maintenance")
-        assert maint_resp.status_code == 200
+        assert maint_resp.status_code == 202, maint_resp.text
+        maint_job = _wait_api_job(admin_client, str(maint_resp.json()["job_id"]))
+        assert maint_job["status"] == "SUCCEEDED"
         audit_resp = admin_client.get("/api/audit")
         assert audit_resp.status_code == 200
         entries = audit_resp.json()["entries"]
@@ -465,6 +493,27 @@ def test_scenario_9_adversarial_security() -> None:
             check=False,
         )
         assert proc_trav.returncode != 0
+
+        # Sensitive .ssh directory inside an allowed root must be rejected/excluded server-side
+        proc_ssh = subprocess.run(
+            ["rsync", "-a", "-e", ssh_str, f"backup-svc@{cfg.address}:/srv/app/uploads/.ssh/id_rsa", tmp],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_ssh.returncode != 0
+
+        if os.environ.get("E2E_SSH_EXCLUDE_FIXTURE") == "1":
+            ssh_fixture_dir = Path(tmp) / "ssh_exclude_test"
+            ssh_fixture_dir.mkdir(parents=True, exist_ok=True)
+            proc_tree = subprocess.run(
+                ["rsync", "-a", "-e", ssh_str, f"backup-svc@{cfg.address}:/srv/app/uploads/", str(ssh_fixture_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_tree.returncode == 0, proc_tree.stderr
+            assert not (ssh_fixture_dir / ".ssh" / "id_rsa").exists(), "Server-side .ssh exclude did not block id_rsa"
 
         # 3. MITM detection: corrupt known_hosts temporarily and verify SSH rejects connection
         orig_kh = kh_path.read_text(encoding="utf-8")

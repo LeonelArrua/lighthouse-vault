@@ -186,8 +186,14 @@ for raw_path in "$@"; do
     is_in_allowed_roots "$canon_path" || deny "path outside allowed_roots: $canon_path"
 done
 
-# Reconstruct exact argument vector without eval
+# Reconstruct exact argument vector without eval, enforcing sensitive subpath excludes
 # shellcheck disable=SC2086
 set -- $cmd
-shift 1
-exec "$RSYNC_BIN" "$@"
+shift 3
+exec "$RSYNC_BIN" --server --sender \
+    --exclude=.ssh/ \
+    --exclude=shadow \
+    --exclude=shadow-* \
+    --exclude=gshadow \
+    --exclude=gshadow-* \
+    "$@"

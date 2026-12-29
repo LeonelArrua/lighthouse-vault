@@ -69,15 +69,21 @@ def build_saml_settings(saml_cfg: SamlConfig) -> dict[str, Any]:
 
 def prepare_saml_request(request: Request, form_data: dict[str, Any] | None = None) -> dict[str, Any]:
     """Convert FastAPI Request into the dictionary expected by python3-saml."""
-    host_header = request.headers.get("host") or request.url.netloc
-    port = request.url.port
-    if port is None:
-        if ":" in host_header:
-            port = int(host_header.rsplit(":", 1)[1])
-        else:
-            port = 443 if request.url.scheme == "https" else 80
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = forwarded_proto if forwarded_proto in ("http", "https") else request.url.scheme
+    is_https = scheme == "https"
+
+    host_header = (
+        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        or request.headers.get("host")
+        or request.url.netloc
+    )
+    if ":" in host_header:
+        port = int(host_header.rsplit(":", 1)[1])
+    else:
+        port = 443 if is_https else 80
     return {
-        "https": "on" if request.url.scheme == "https" else "off",
+        "https": "on" if is_https else "off",
         "http_host": host_header,
         "server_port": port,
         "script_name": request.url.path,

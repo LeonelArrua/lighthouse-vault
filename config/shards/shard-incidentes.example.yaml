@@ -1,0 +1,11 @@
+shard_id: shard-incidentes
+backend: s3
+bucket: your-kopia-incidents-bucket
+prefix: incidentes
+region: us-east-1
+# Display-only hint; actual AWS S3 storage class transitions are governed by S3 Lifecycle Rules.
+storage_class: STANDARD
+retention_mode: null
+retention_days: 0
+compression: zstd
+kopia_config_path: /data/state/kopia/shard-incidentes.config

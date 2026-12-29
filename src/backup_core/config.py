@@ -23,6 +23,11 @@ def validate_identifier(value: str, label: str = "identifier") -> str:
     return value
 
 
+def validate_pin_label(value: str) -> str:
+    """Validate Kopia snapshot pin labels against safe characters (no spaces, flags, or control chars)."""
+    return validate_identifier(value, label="pin label")
+
+
 class AppSettings(BaseSettings):
     """Global orchestrator settings loaded from environment variables."""
 
@@ -40,6 +45,9 @@ class AppSettings(BaseSettings):
     zfs_pool_root: str = "tank/backups"
     max_concurrent_jobs: int = 4
     max_per_group: int = 2
+    trusted_proxy_ips: str = "127.0.0.1"
+    cloudwatch_s3_metrics_enabled: bool = False
+    cloudwatch_s3_cache_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     session_secret: str = DEFAULT_DEV_SESSION_SECRET
     cookie_secure: bool = False
     restore_allowed_roots: list[Path] = Field(default_factory=lambda: [Path("/tmp")])
@@ -68,7 +76,20 @@ class ShardConfig(BaseModel):
     region: str = "us-east-1"
     endpoint: str | None = None
     retention_mode: Literal["GOVERNANCE", "COMPLIANCE"] | None = "GOVERNANCE"
-    retention_days: int = 1
+    retention_days: int = Field(default=1, ge=0)
+    storage_class: Literal[
+        "STANDARD",
+        "STANDARD_IA",
+        "ONEZONE_IA",
+        "INTELLIGENT_TIERING",
+        "GLACIER_IR",
+        "GLACIER",
+        "DEEP_ARCHIVE",
+    ] | None = None
+    compression: str = "zstd"
+    keep_daily: int | None = None
+    keep_weekly: int | None = None
+    keep_monthly: int | None = None
     ca_cert_path: Path | None = None
     filesystem_path: str | None = None
     kopia_config_path: Path

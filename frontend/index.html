@@ -367,6 +367,67 @@
     </form>
   </dialog>
 
+  <!-- Modal: Congelar copia por incidente -->
+  <dialog id="modal-pin" class="modal" aria-labelledby="modal-pin-title">
+    <form id="form-pin" class="modal-box" method="dialog" novalidate>
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-pin-title" class="modal-title">Congelar copia por incidente</h2>
+          <p class="modal-subtitle">Copia seleccionada: <strong id="pin-backup-label">—</strong></p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-pin">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-copy">
+          Esta copia quedará fijada sin vencimiento automático y no será eliminada por la rotación de retención ni por la limpieza de caché local.
+        </p>
+        <div class="field">
+          <label for="pin-reason">Etiqueta / motivo del congelamiento</label>
+          <input type="text" id="pin-reason" placeholder="incidente-2026-01" required aria-describedby="pin-reason-hint pin-error" />
+          <span id="pin-reason-hint" class="field-hint">Solo letras, números, puntos, guiones o guiones bajos (ej. <code>incidente-2026-01</code>).</span>
+        </div>
+        <div id="pin-error" class="alert-box alert-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-pin">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-pin">Congelar copia</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Copia manual / incidente -->
+  <dialog id="modal-manual-backup" class="modal" aria-labelledby="modal-manual-backup-title">
+    <form id="form-manual-backup" class="modal-box" method="dialog" novalidate>
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-manual-backup-title" class="modal-title">Copia manual / incidente</h2>
+          <p class="modal-subtitle">Equipo: <strong id="manual-backup-host-label">—</strong></p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-manual-backup">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-copy">
+          Podés enviar esta copia puntual a un repositorio alternativo (por ejemplo, uno sin bloqueo inmutable para incidentes) y opcionalmente congelarla sin vencimiento.
+        </p>
+        <div class="field">
+          <label for="manual-backup-shard">Repositorio de destino</label>
+          <select id="manual-backup-shard" required aria-describedby="manual-backup-error"></select>
+        </div>
+        <div class="field">
+          <label for="manual-backup-pin">Congelar sin vencimiento (opcional)</label>
+          <input type="text" id="manual-backup-pin" placeholder="Opcional: ej. incidente-2026-01" aria-describedby="manual-backup-pin-hint manual-backup-error" />
+          <span id="manual-backup-pin-hint" class="field-hint">Si indicás una etiqueta, la copia se fijará automáticamente para que no expire.</span>
+        </div>
+        <div id="manual-backup-result" class="alert-box alert-success hidden" role="status" aria-live="polite"></div>
+        <div id="manual-backup-error" class="alert-box alert-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-manual-backup">Cerrar</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-manual-backup">Iniciar copia manual</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast-container" class="toast-container" role="region" aria-label="Notificaciones" aria-live="polite"></div>
 
   <script src="/app.js"></script>

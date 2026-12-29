@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from backup_core.config import ShardConfig
+from backup_core.config import ShardConfig, validate_pin_label
 
 
 class KopiaDriver:
@@ -84,6 +84,20 @@ class KopiaDriver:
             ["repository", "create", *backend_args, "--persist-credentials"],
             password=password,
         )
+        if shard.backend == "s3" and shard.retention_mode and shard.retention_days > 0:
+            self._run(shard, ["maintenance", "set", "--extend-object-locks=true"])
+
+        policy_args = ["policy", "set", "--global"]
+        if shard.compression:
+            policy_args.extend(["--compression", shard.compression])
+        if shard.keep_daily is not None:
+            policy_args.extend(["--keep-daily", str(shard.keep_daily)])
+        if shard.keep_weekly is not None:
+            policy_args.extend(["--keep-weekly", str(shard.keep_weekly)])
+        if shard.keep_monthly is not None:
+            policy_args.extend(["--keep-monthly", str(shard.keep_monthly)])
+        if len(policy_args) > 3:
+            self._run(shard, policy_args)
 
     def connect_shard(self, shard: ShardConfig, password: str) -> None:
         """Connect to an existing Kopia repository (e.g. disaster recovery on clean central)."""
@@ -99,9 +113,13 @@ class KopiaDriver:
         shard: ShardConfig,
         source_path: Path,
         tags: dict[str, str] | None = None,
+        *,
+        override_source: str | None = None,
     ) -> str:
         """Snapshot a read-only local snapshot directory and return kopia_snapshot_id."""
         args = ["snapshot", "create", str(source_path), "--json"]
+        if override_source:
+            args.extend(["--override-source", override_source])
         if tags:
             for k, v in tags.items():
                 args.extend(["--tags", f"{k}:{v}"])
@@ -116,7 +134,12 @@ class KopiaDriver:
         """Snapshot encrypted host configs (.enc.yaml) to the shard repository for DR recovery."""
         if not hosts_dir.exists() or not any(hosts_dir.glob("*.enc.yaml")):
             return None
-        return self.create_snapshot(shard, hosts_dir, tags={"kind": "inventory", "shard": shard.shard_id})
+        return self.create_snapshot(
+            shard,
+            hosts_dir,
+            tags={"kind": "inventory", "shard": shard.shard_id},
+            override_source="backup-core@central:/inventory/hosts",
+        )
 
     def restore_path(
         self,
@@ -158,6 +181,16 @@ class KopiaDriver:
         proc = self._run(shard, ["snapshot", "list", "--all", "--json"])
         data = json.loads(proc.stdout or "[]")
         return list(data) if isinstance(data, list) else []
+
+    def pin_snapshot(self, shard: ShardConfig, kopia_snapshot_id: str, pin_name: str) -> None:
+        """Pin a Kopia snapshot so retention policies never remove it until unpinned."""
+        safe_pin = validate_pin_label(pin_name)
+        self._run(shard, ["snapshot", "pin", f"--add={safe_pin}", kopia_snapshot_id])
+
+    def unpin_snapshot(self, shard: ShardConfig, kopia_snapshot_id: str, pin_name: str) -> None:
+        """Remove a pin label from a Kopia snapshot."""
+        safe_pin = validate_pin_label(pin_name)
+        self._run(shard, ["snapshot", "pin", f"--remove={safe_pin}", kopia_snapshot_id])
 
     def run_maintenance(self, shard: ShardConfig) -> str:
         """Run full Kopia maintenance (extends retention locks on deduplicated blobs)."""

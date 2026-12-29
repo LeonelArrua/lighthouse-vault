@@ -8,7 +8,7 @@ KOPIA_PASS="${E2E_KOPIA_PASSWORD:-lab-kopia-escrow-password-01}"
 
 restore_app_fixture() {
   $COMPOSE exec -T target-app sh -c \
-    "printf 'Factura #001 - Cliente PyME S.A. - Total: 1500.00\n' > /srv/app/uploads/factura-001.txt"
+    "printf 'Factura #001 - Cliente PyME S.A. - Total: 1500.00\n' > /srv/app/uploads/factura-001.txt && rm -rf /srv/app/uploads/.ssh"
 }
 trap restore_app_fixture EXIT
 
@@ -57,8 +57,11 @@ $COMPOSE exec -T target-app sh -c \
   "printf 'ENCRYPTED_BY_RANSOMWARE_XXX\n' > /srv/app/uploads/factura-001.txt"
 
 echo "=== 6. Run pytest E2E suite (Scenarios 0-9, S3 Object Lock active) ==="
+$COMPOSE exec -T target-app sh -c \
+  "mkdir -p /srv/app/uploads/.ssh && printf 'PRIVATE_KEY_FIXTURE\n' > /srv/app/uploads/.ssh/id_rsa"
 $COMPOSE exec -T \
   -e "E2E_CLEAN_APP_BACKUP_ID=${CLEAN_BACKUP_ID}" \
   -e "E2E_CLEAN_FACTURA_SHA256=${CLEAN_SHA}" \
   -e "E2E_KOPIA_PASSWORD=${KOPIA_PASS}" \
+  -e "E2E_SSH_EXCLUDE_FIXTURE=1" \
   backup-central pytest -v /app/tests/e2e_verify.py

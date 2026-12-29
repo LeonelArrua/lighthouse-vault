@@ -9,12 +9,14 @@
 ## Key Features
 
 - **Agentless target onboarding**: A single standalone POSIX `/bin/sh` script works across Debian, Ubuntu, and minimal Alpine hosts (no Python or Bash required on targets).
-- **Least-privilege SSH pull architecture**: Targets expose only a restricted `backup-svc` user with forced command dispatch (`dispatch.sh`), `from="<CENTRAL_IP>"`, no forwarding/PTY, strict `ALLOWED_ROOTS` and `HARD_DENY` policy enforcement, and `visudo`-validated sudoers rules.
-- **Immutable cloud storage**: Kopia repositories backed by S3 Versioning + Object Lock (`COMPLIANCE` or `GOVERNANCE`) protect snapshots even against compromised credentials.
+- **Least-privilege SSH pull architecture**: Targets expose only a restricted `backup-svc` user with forced command dispatch (`dispatch.sh`), `from="<CENTRAL_IP>"`, no forwarding/PTY, strict `ALLOWED_ROOTS` and `HARD_DENY` policy enforcement, mandatory server-side exclusions (`.ssh/`, `shadow*`, `gshadow*`) in `ro-rsync.sh`, validated per-host DB connection parameters (`PG_*`/`MYSQL_*`) in `policy.conf`, and `visudo`-validated sudoers rules.
+- **Immutable cloud storage & fleet-scale Kopia**: Sharded Kopia repositories backed by S3 Versioning + Object Lock (`COMPLIANCE` or `GOVERNANCE`) use stable per-host `--override-source` paths (preserving incremental caching and retention expiry), automatically enable `maintenance set --extend-object-locks=true` plus global compression/retention policies during `init-shard`, and snapshot encrypted host inventory once per shard on `run-backup --all`.
+- **Incident preservation & ad-hoc copies**: Freeze individual snapshots indefinitely (`pin-backup` / `unpin-backup`, protected from `prune-local`, with RBAC split `operator` to pin / `security_admin` to unpin) or run manual backups to alternate/non-locked shards (see [config/shards/shard-incidentes.example.yaml](config/shards/shard-incidentes.example.yaml)) with optional auto-pinning (`--shard`, `--pin-reason`).
+- **Read-only S3 visibility & CloudWatch metrics**: Repositories display read-only `storage_class` and immutability status (actual class transitions stay strictly in AWS S3 Lifecycle Rules), plus opt-in daily `AWS/S3` `BucketSizeBytes` and `NumberOfObjects` metrics via read-only CloudWatch calls with in-memory TTL caching.
 - **Fast local restores (`$0` egress)**: Keeps recent incremental snapshots locally for instant recovery and automatically transitions older snapshots to `CLOUD_ONLY` in Kopia S3.
 - **Fleet health probes, structured logs & webhook alerts**: Live SSH reachability/latency probes, backup freshness checks, per-host backed-up volume metrics, `0600` rotated JSONL event logs, and validated HTTPS webhook notifications (`BACKUP_CORE_ALERT_WEBHOOK_URL`).
-- **Decoupled, accessible web console (`frontend/`)**: Standalone `nginx:1.27-alpine` microservice (WCAG 2.2 AA accessible, responsive from `320px`, strict CSP and security headers) completely isolated from the core backup engine so UI failures or restarts never affect backup execution.
-- **Headless control plane & RBAC**: FastAPI API with Microsoft Entra ID SAML 2.0 SSO, role-based access (`viewer`, `operator`, `security_admin`), CSRF `Origin` enforcement, restore-directory sandboxing, and audit logging.
+- **Decoupled, accessible web console (`frontend/`)**: Standalone `nginx:1.27-alpine` microservice (WCAG 2.2 AA accessible, responsive from `320px`, strict CSP and security headers, `X-Forwarded-Proto` preservation) completely isolated from the core backup engine so UI failures or restarts never affect backup execution.
+- **Headless async control plane & RBAC**: FastAPI API with Microsoft Entra ID SAML 2.0 SSO (reverse-proxy aware via `BACKUP_CORE_TRUSTED_PROXY_IPS`), role-based access (`viewer`, `operator`, `security_admin`), SQLite-backed host target listings (no SOPS decryption loops on `GET /api/hosts`), `202 Accepted` async jobs (`/api/jobs`) for backup/restore/maintenance, CSRF `Origin` enforcement, restore-directory sandboxing, and audit logging.
 - **Encrypted inventory & secret hygiene**: Host configs and exclusive SSH keys are encrypted at rest with SOPS/`age` (`config/hosts/<host_id>.enc.yaml`); `KOPIA_PASSWORD` is supplied manually and never stored in the repo.
 - **AI-CLI ready**: Ships with [AGENTS.md](AGENTS.md), [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md), and a portable deployment skill at [skills/deploy-backup-system/SKILL.md](skills/deploy-backup-system/SKILL.md).
 
@@ -64,17 +66,23 @@ backup-core doctor
    - `s3:DeleteObjectVersion`
    - `s3:BypassGovernanceRetention`
    - `s3:PutBucketObjectLockConfiguration`
+   - `s3:PutLifecycleConfiguration`
    - `s3:DeleteBucket`
    - `secretsmanager:*`
-3. Store `KOPIA_PASSWORD` outside the repository (e.g., AWS Secrets Manager + offline vault).
+3. *(Optional, for panel S3 usage metrics)* Grant read-only `cloudwatch:ListMetrics` and `cloudwatch:GetMetricStatistics` on the `AWS/S3` namespace and set `BACKUP_CORE_CLOUDWATCH_S3_METRICS_ENABLED=true`.
+4. Store `KOPIA_PASSWORD` outside the repository (e.g., AWS Secrets Manager + offline vault).
 
 ### 2. Configure & Initialize a Kopia Shard
 
-Copy [config/shards/shard-01.example.yaml](config/shards/shard-01.example.yaml) to `config/shards/shard-01.yaml` (gitignored), set your bucket and region, export AWS credentials (`AWS_PROFILE` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`), and initialize:
+Copy [config/shards/shard-01.example.yaml](config/shards/shard-01.example.yaml) to `config/shards/shard-01.yaml` (gitignored), set your bucket, region, `storage_class` (display-only hint; configure actual `STANDARD_IA` / `GLACIER_IR` transitions with AWS S3 Lifecycle Rules), and optional global policy (`compression`, `keep_daily`, `keep_weekly`, `keep_monthly`). Export AWS credentials (`AWS_PROFILE` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`), and initialize:
 
 ```bash
 backup-core init-shard --shard shard-01
 ```
+
+On S3 shards with `retention_mode` and `retention_days > 0`, `init-shard` automatically runs `kopia maintenance set --extend-object-locks=true` and applies the configured global Kopia policy.
+
+For manual ad-hoc incident copies without Object Lock (`retention_mode: null`, `retention_days: 0`), optionally copy [config/shards/shard-incidentes.example.yaml](config/shards/shard-incidentes.example.yaml) to `config/shards/shard-incidentes.yaml` pointing to a separate bucket without Object Lock and initialize it the same way.
 
 To reconnect an existing shard during disaster recovery:
 
@@ -97,7 +105,7 @@ backup-core add-host \
   --key-type ed25519
 ```
 
-For PostgreSQL targets, include `--databases '[{"engine":"pg","database":"app_db","password":"<db-password>"}]'`. Use `--key-type rsa4096` only for legacy targets without `ed25519` support.
+For PostgreSQL or MySQL targets, include `--databases '[{"engine":"pg","database":"app_db","host":"127.0.0.1","port":5432,"user":"backup_ro","password":"<db-password>"}]'` (`host`, `port`, and `user` are optional and written validated to `/etc/backup-svc/policy.conf` on the target). Use `--key-type rsa4096` only for legacy targets without `ed25519` support.
 
 Copy and execute the generated onboarding script as `root` on the target:
 
@@ -115,9 +123,16 @@ backup-core verify-host web-01
 ### 4. Operate Backups, Health Probes, Restores & Maintenance
 
 ```bash
-# Run a backup for one host or all ACTIVE hosts
+# Run a backup for one host or all ACTIVE hosts (inventory snapshotted once per shard on --all)
 backup-core run-backup --host web-01
 backup-core run-backup --all
+
+# Manual ad-hoc / incident copy to an alternate shard with optional indefinite freeze pin
+backup-core run-backup --host web-01 --shard shard-incidentes --pin-reason incidente-2026-01
+
+# Freeze or unfreeze an existing snapshot (prevents retention expiry and prune-local removal)
+backup-core pin-backup <backup_id> --reason incidente-2026-01
+backup-core unpin-backup <backup_id>
 
 # Check SSH uptime, backup freshness, and storage volume (optionally emit alerts)
 backup-core check-health
@@ -132,7 +147,7 @@ backup-core list-backups --host web-01
 # Restore a file or directory (uses local snapshot if present, else Kopia S3)
 backup-core fetch <backup_id> --path files/srv/app/uploads/example.txt --out /tmp/restore
 
-# Prune older local snapshots (retains immutable cloud copies as CLOUD_ONLY)
+# Prune older local snapshots (skips pinned backups; retains cloud copies as CLOUD_ONLY)
 backup-core prune-local --host web-01 --keep-last 1
 
 # Run full Kopia maintenance to extend retention locks
@@ -147,12 +162,17 @@ backup-core maintenance --shard shard-01
    export BACKUP_CORE_ENVIRONMENT=production
    export BACKUP_CORE_SESSION_SECRET="<random-32+-char-secret>"
    export BACKUP_CORE_COOKIE_SECURE=true
+   export BACKUP_CORE_TRUSTED_PROXY_IPS="<reverse-proxy-ip>"
    export BACKUP_CORE_RESTORE_ALLOWED_ROOTS='["/var/restore-staging"]'
    # Optional HTTPS webhook for failure/health alerts:
    export BACKUP_CORE_ALERT_WEBHOOK_URL="https://hooks.example.com/services/..."
+   # Optional read-only AWS CloudWatch S3 storage metrics on the Repositories tab:
+   export BACKUP_CORE_CLOUDWATCH_S3_METRICS_ENABLED=true
+   export BACKUP_CORE_CLOUDWATCH_S3_CACHE_TTL_SECONDS=3600
 
    backup-core serve-api --host 127.0.0.1 --port 8000
    ```
+   Backup, restore (`fetch`), and shard maintenance endpoints run asynchronously (`202 Accepted` with `job_id`, polled via `GET /api/jobs/{job_id}`; pass `?wait=true` for synchronous calls).
 3. Build and run the standalone frontend container ([frontend/Dockerfile](frontend/Dockerfile)), pointing `BACKEND_URL` at the headless API behind your TLS reverse proxy:
    ```bash
    docker build -t lighthouse-vault-frontend ./frontend
@@ -177,11 +197,13 @@ See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the full security har
 | `backup-core add-host ...` | Register host, encrypt config, and generate POSIX `sh` onboard script |
 | `backup-core verify-host <host_id>` | Pin SSH host key, run probes, and promote host to `ACTIVE` |
 | `backup-core check-health [--host <id>] [--alert]` | Probe SSH reachability/latency, backup freshness, and backed-up storage totals |
-| `backup-core run-backup --host <id>` / `--all` | Execute pull backups with bounded concurrency |
-| `backup-core list-backups [--host <id>]` | Show cataloged backups (`LOCAL_AND_CLOUD` / `CLOUD_ONLY`) |
+| `backup-core run-backup --host <id>` / `--all` | Execute pull backups with bounded concurrency (`--shard` and `--pin-reason` for single-host incident copies) |
+| `backup-core pin-backup <backup_id> --reason <label>` | Freeze a snapshot indefinitely in Kopia and SQLite (protected from retention and `prune-local`) |
+| `backup-core unpin-backup <backup_id>` | Remove an indefinite freeze pin from a backup |
+| `backup-core list-backups [--host <id>]` | Show cataloged backups (`LOCAL_AND_CLOUD` / `CLOUD_ONLY`) and pin state |
 | `backup-core logs [--limit <n>] [--host <id>]` | Display recent structured JSON backup and alert logs |
 | `backup-core fetch <backup_id> --path <p> --out <d>` | Restore a subpath from local cache or Kopia S3 |
-| `backup-core prune-local --host <id> --keep-last <n>` | Prune older local snapshots while preserving cloud copies |
+| `backup-core prune-local --host <id> --keep-last <n>` | Prune older unpinned local snapshots while preserving pinned and cloud copies |
 | `backup-core maintenance --shard <id>` | Extend Kopia retention locks and run shard maintenance |
 | `backup-core serve-api` | Start the headless FastAPI + SAML 2.0 RBAC API |
 

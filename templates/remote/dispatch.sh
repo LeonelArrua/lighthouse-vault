@@ -62,7 +62,7 @@ case "$cmd" in
         command -v pg_dump >/dev/null 2>&1 || deny "pg_dump not installed"
         IFS= read -r PGPASSWORD || deny "missing db password on stdin"
         export PGPASSWORD
-        exec pg_dump -h 127.0.0.1 -U backup_ro --no-owner --no-acl "$db_name"
+        exec pg_dump -h "${PG_HOST:-127.0.0.1}" -p "${PG_PORT:-5432}" -U "${PG_USER:-backup_ro}" --no-owner --no-acl "$db_name"
         ;;
     "dump-mysql "*)
         db_name="${cmd#dump-mysql }"
@@ -74,7 +74,7 @@ case "$cmd" in
         command -v mysqldump >/dev/null 2>&1 || deny "mysqldump not installed"
         IFS= read -r MYSQL_PWD || deny "missing db password on stdin"
         export MYSQL_PWD
-        exec mysqldump -h 127.0.0.1 -u backup_ro --single-transaction --quick "$db_name"
+        exec mysqldump -h "${MYSQL_HOST:-127.0.0.1}" -P "${MYSQL_PORT:-3306}" -u "${MYSQL_USER:-backup_ro}" --single-transaction --quick "$db_name"
         ;;
     *)
         deny "command not in whitelist"

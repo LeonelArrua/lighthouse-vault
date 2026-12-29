@@ -2,6 +2,8 @@ shard_id: shard-01
 bucket: your-kopia-backup-lab-bucket
 prefix: shard-01
 region: us-east-1
+# Display-only hint; actual AWS S3 storage class transitions are governed by S3 Lifecycle Rules.
+storage_class: GLACIER_IR
 retention_mode: GOVERNANCE
 retention_days: 1
 aws_profile_env: AWS_PROFILE

@@ -164,6 +164,33 @@
     return msg;
   }
 
+  function describeCloudWatchStorageType(st) {
+    const map = {
+      StandardStorage: "Standard",
+      StandardIAStorage: "Standard-IA",
+      OneZoneIAStorage: "One Zone-IA",
+      GlacierInstantRetrievalStorage: "Glacier Instant Retrieval",
+      GlacierStorage: "Glacier Flexible",
+      DeepArchiveStorage: "Glacier Deep Archive",
+      IntelligentTieringFAStorage: "Intelligent-Tiering FA",
+      IntelligentTieringIAStorage: "Intelligent-Tiering IA",
+    };
+    return map[st] || st;
+  }
+
+  function describeStorageClass(sc) {
+    const map = {
+      STANDARD: "S3 Standard",
+      STANDARD_IA: "S3 Standard-IA",
+      ONEZONE_IA: "S3 One Zone-IA",
+      INTELLIGENT_TIERING: "S3 Intelligent-Tiering",
+      GLACIER_IR: "S3 Glacier Instant Retrieval",
+      GLACIER: "S3 Glacier Flexible Retrieval",
+      DEEP_ARCHIVE: "S3 Glacier Deep Archive",
+    };
+    return map[String(sc || "").toUpperCase()] || sc || "No especificada";
+  }
+
   function describeAuditAction(action) {
     const map = {
       SAML_LOGIN: "Inicio de sesión SSO",
@@ -172,6 +199,8 @@
       UPDATE_TARGETS: "Actualización de rutas de respaldo",
       RUN_BACKUP: "Ejecución manual de respaldo",
       PRUNE_LOCAL: "Limpieza de caché local",
+      PIN_BACKUP: "Copia congelada por incidente",
+      UNPIN_BACKUP: "Congelamiento de copia removido",
       RUN_MAINTENANCE: "Mantenimiento de repositorio",
       ALERT: "Alerta registrada",
     };
@@ -542,6 +571,19 @@
     }
   }
 
+  async function pollJob(jobId, intervalMs = 1500, timeoutMs = 3600000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const job = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (job.status === "SUCCEEDED") return job.result || {};
+      if (job.status === "FAILED") {
+        throw new Error(job.error_message || "La operación falló");
+      }
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+    throw new Error("Tiempo de espera agotado esperando la operación en segundo plano");
+  }
+
   async function runBackupForHost(hostId, btn) {
     if (!hasRole("operator")) return;
     const origText = btn ? btn.textContent : "";
@@ -552,7 +594,10 @@
     }
     toast(`Iniciando copia de seguridad en ${hostId}…`, "ok");
     try {
-      const res = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/backup`, { method: "POST" });
+      let res = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/backup`, { method: "POST" });
+      if (res && res.job_id) {
+        res = await pollJob(res.job_id);
+      }
       const kind = res.status === "LOCAL_AND_CLOUD" ? "ok" : "warn";
       toast(`Copia completada en ${hostId} (${formatBytes(res.size_bytes)}).`, kind);
       await Promise.all([loadOverview(true), loadBackups(), loadLogs()]);
@@ -652,6 +697,7 @@
               <div class="action-group">
                 <button type="button" class="btn btn-sm" data-action="edit-targets" data-host="${escapeHtml(h.host_id)}" aria-label="Configurar rutas de ${escapeHtml(h.host_id)}">Configurar rutas</button>
                 <button type="button" class="btn btn-sm" data-action="open-prune" data-host="${escapeHtml(h.host_id)}" aria-label="Liberar caché local de ${escapeHtml(h.host_id)}">Liberar caché local</button>
+                <button type="button" class="btn btn-sm" data-action="open-manual-backup" data-host="${escapeHtml(h.host_id)}" aria-label="Copia manual o por incidente de ${escapeHtml(h.host_id)}">Copia manual / incidente</button>
                 <button type="button" class="btn btn-primary btn-sm" data-action="backup" data-host="${escapeHtml(h.host_id)}" aria-label="Respaldar ahora ${escapeHtml(h.host_id)}">Respaldar ahora</button>
               </div>
             ` : ""}
@@ -698,10 +744,21 @@
     }
 
     const canOperate = hasRole("operator");
+    const canAdmin = hasRole("security_admin");
     container.innerHTML = filtered.map((b) => {
       const repl = describeReplication(b.status);
       const ts = b.finished_at || b.started_at;
       const ref = shortRef(b.backup_id);
+      const isPinned = Boolean(b.pinned);
+      const pinBadge = isPinned
+        ? renderBadge({ label: "Congelada", cls: "badge-warn", sym: "★" })
+        : "";
+      const pinMeta = isPinned && b.pin_reason
+        ? `<span aria-hidden="true">·</span><span>Motivo: <strong>${escapeHtml(b.pin_reason)}</strong></span>`
+        : "";
+      const pinAction = isPinned
+        ? (canAdmin ? `<button type="button" class="btn btn-sm" data-action="unpin" data-backup="${escapeHtml(b.backup_id)}" aria-label="Quitar congelamiento de copia ${escapeHtml(ref)}">Quitar congelamiento</button>` : "")
+        : (canOperate ? `<button type="button" class="btn btn-sm" data-action="open-pin" data-backup="${escapeHtml(b.backup_id)}" aria-label="Congelar copia ${escapeHtml(ref)} por incidente">Congelar</button>` : "");
       return `
         <article class="list-row">
           <div class="list-row-main">
@@ -709,15 +766,18 @@
               <span>${escapeHtml(b.host_id)}</span>
               <span class="ref-chip">Copia ${escapeHtml(ref)}</span>
               ${renderBadge(repl)}
+              ${pinBadge}
             </div>
             <div class="list-row-meta">
               <span>${escapeHtml(formatRelativeTime(ts))} (${escapeHtml(formatDateTime(ts))})</span>
               <span aria-hidden="true">·</span>
               <span>Repositorio: ${escapeHtml(b.shard_id)}</span>
+              ${pinMeta}
             </div>
           </div>
           <div class="list-row-right">
             <span class="size-pill">${escapeHtml(formatBytes(b.size_bytes))}</span>
+            ${pinAction}
             ${canOperate ? `<button type="button" class="btn btn-primary btn-sm" data-action="open-restore" data-backup="${escapeHtml(b.backup_id)}" aria-label="Restaurar archivos de ${escapeHtml(b.host_id)} copia ${escapeHtml(ref)}">Restaurar archivos</button>` : ""}
           </div>
         </article>
@@ -810,10 +870,11 @@
   /* ==========================================================================
      TAB 5: Almacenamiento y auditoría
      ========================================================================== */
-  async function loadAdmin() {
+  async function loadAdmin(refreshMetrics = false) {
     setBusy("shards-list", true, !state.shards.length);
     try {
-      const shardData = await apiFetch("/api/shards");
+      const qs = refreshMetrics ? "?refresh_metrics=true" : "";
+      const shardData = await apiFetch(`/api/shards${qs}`);
       state.shards = shardData.shards || [];
       state.maintenanceRuns = shardData.maintenance_runs || [];
       renderShardsAndMaintenance();
@@ -851,11 +912,61 @@
       sContainer.innerHTML = `<div class="empty-state">No hay repositorios de almacenamiento configurados.</div>`;
     } else {
       sContainer.innerHTML = state.shards.map((s) => {
+        const isImmutable = Boolean(
+          s.immutable !== undefined ? s.immutable : (s.retention_mode && Number(s.retention_days) > 0)
+        );
         const retMode = s.retention_mode === "COMPLIANCE"
           ? "Bloqueo estricto (Compliance)"
           : (s.retention_mode === "GOVERNANCE" ? "Bloqueo gobernado (Governance)" : "Estándar");
         const daysLabel = `${s.retention_days} ${Number(s.retention_days) === 1 ? "día" : "días"}`;
+        const retentionText = isImmutable
+          ? `${retMode} · ${daysLabel}`
+          : "Sin bloqueo inmutable (borrable manualmente)";
         const bucketPath = s.bucket ? (s.prefix ? `${s.bucket}/${s.prefix}` : s.bucket) : "Almacenamiento local";
+        const storageClassLabel = (s.backend || "").toLowerCase() === "s3"
+          ? `${describeStorageClass(s.storage_class)} (solo lectura)`
+          : "Almacenamiento local";
+
+        let s3MetricsHtml = "";
+        if ((s.backend || "").toLowerCase() === "s3" && s.s3_metrics) {
+          const m = s.s3_metrics;
+          if (m.available) {
+            const breakdownEntries = Object.entries(m.storage_breakdown || {});
+            const breakdownText = breakdownEntries.length
+              ? breakdownEntries
+                  .map(([k, v]) => `${describeCloudWatchStorageType(k)}: ${formatBytes(v)}`)
+                  .join(" · ")
+              : "";
+            const sampleText = m.sampled_at ? ` · Muestra: ${formatDateTime(m.sampled_at)}` : "";
+            const objLabel = m.object_count !== null && m.object_count !== undefined
+              ? Number(m.object_count).toLocaleString("es-AR")
+              : "—";
+            s3MetricsHtml = `
+              <div class="meta-item">
+                <span class="meta-label">Uso real en AWS S3 (CloudWatch)</span>
+                <span class="meta-val">${escapeHtml(m.size_human || "0 B")}</span>
+                ${(breakdownText || sampleText) ? `<span class="kpi-hint">${escapeHtml(breakdownText + sampleText)}</span>` : ""}
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">Objetos en S3</span>
+                <span class="meta-val">${escapeHtml(objLabel)}</span>
+              </div>
+            `;
+          } else {
+            const reasonMap = {
+              disabled: "Desactivado en configuración",
+              custom_endpoint: "No aplica (almacenamiento S3 local/custom)",
+              no_datapoints: "Sin muestras recientes (AWS actualiza 1 vez/día)",
+            };
+            const msg = reasonMap[m.reason] || "No disponible (verificar permisos CloudWatch)";
+            s3MetricsHtml = `
+              <div class="meta-item">
+                <span class="meta-label">Uso real en AWS S3 (CloudWatch)</span>
+                <span class="meta-val">${escapeHtml(msg)}</span>
+              </div>
+            `;
+          }
+        }
 
         return `
           <article class="entity-card">
@@ -868,7 +979,9 @@
                   <span>Región: ${escapeHtml(s.region || "—")}</span>
                 </div>
               </div>
-              ${renderBadge({ label: "Inmutabilidad activa", cls: "badge-ok", sym: "✓" })}
+              ${renderBadge(isImmutable
+                ? { label: "Inmutabilidad activa", cls: "badge-ok", sym: "✓" }
+                : { label: "Sin bloqueo inmutable", cls: "badge-warn", sym: "!" })}
             </div>
 
             <div class="meta-grid">
@@ -878,12 +991,17 @@
               </div>
               <div class="meta-item">
                 <span class="meta-label">Política de retención</span>
-                <span class="meta-val">${escapeHtml(retMode)} · ${escapeHtml(daysLabel)}</span>
+                <span class="meta-val">${escapeHtml(retentionText)}</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">Clase de almacenamiento S3</span>
+                <span class="meta-val">${escapeHtml(storageClassLabel)}</span>
               </div>
               <div class="meta-item">
                 <span class="meta-label">Servidor de almacenamiento</span>
                 <span class="meta-val">${escapeHtml(s.endpoint || "AWS S3")}</span>
               </div>
+              ${s3MetricsHtml}
             </div>
 
             ${canAdmin ? `
@@ -972,7 +1090,10 @@
     }
     toast(`Iniciando mantenimiento en ${shardId}…`, "ok");
     try {
-      await apiFetch(`/api/shards/${encodeURIComponent(shardId)}/maintenance`, { method: "POST" });
+      let res = await apiFetch(`/api/shards/${encodeURIComponent(shardId)}/maintenance`, { method: "POST" });
+      if (res && res.job_id) {
+        await pollJob(res.job_id);
+      }
       toast(`Mantenimiento completado en ${shardId}.`, "ok");
       await loadAdmin();
     } catch (err) {
@@ -1064,6 +1185,59 @@
     document.getElementById("prune-result").classList.add("hidden");
     setFieldError(["prune-keep-last"], "prune-error", "");
     openModal("modal-prune", triggerEl);
+  }
+
+  function openPinModal(backupId, triggerEl) {
+    const b = state.backups.find((item) => item.backup_id === backupId);
+    const label = b ? `${b.host_id} (${shortRef(backupId)})` : backupId;
+    document.getElementById("pin-backup-label").textContent = label;
+    document.getElementById("form-pin").dataset.backupId = backupId;
+    document.getElementById("pin-reason").value = "";
+    setFieldError(["pin-reason"], "pin-error", "");
+    openModal("modal-pin", triggerEl);
+  }
+
+  async function unpinBackup(backupId, btn) {
+    if (!hasRole("security_admin")) return;
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch(`/api/backups/${encodeURIComponent(backupId)}/pin`, { method: "DELETE" });
+      toast("Congelamiento removido de la copia.", "ok");
+      await loadBackups();
+    } catch (err) {
+      if (err.status !== 401) toast(`No se pudo quitar el congelamiento: ${err.message}`, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openManualBackupModal(hostId, triggerEl) {
+    if (!state.shards.length) {
+      try {
+        const shardData = await apiFetch("/api/shards");
+        state.shards = shardData.shards || [];
+      } catch (err) {
+        if (err.status !== 401) toast(`No se pudieron cargar los repositorios: ${err.message}`, "err");
+        return;
+      }
+    }
+    const host = state.hosts.find((h) => h.host_id === hostId);
+    document.getElementById("manual-backup-host-label").textContent = hostId;
+    document.getElementById("form-manual-backup").dataset.hostId = hostId;
+    const selectEl = document.getElementById("manual-backup-shard");
+    selectEl.innerHTML = state.shards.map((s) => {
+      const isImmutable = Boolean(
+        s.immutable !== undefined ? s.immutable : (s.retention_mode && Number(s.retention_days) > 0)
+      );
+      const tag = isImmutable ? `inmutable ${s.retention_days}d` : "sin bloqueo inmutable";
+      const cls = (s.backend || "").toLowerCase() === "s3" ? describeStorageClass(s.storage_class) : "Local";
+      const selected = host && host.shard_id === s.shard_id ? " selected" : "";
+      return `<option value="${escapeHtml(s.shard_id)}"${selected}>${escapeHtml(s.shard_id)} — ${escapeHtml(cls)} (${escapeHtml(tag)})</option>`;
+    }).join("");
+    document.getElementById("manual-backup-pin").value = "";
+    document.getElementById("manual-backup-result").classList.add("hidden");
+    setFieldError(["manual-backup-shard", "manual-backup-pin"], "manual-backup-error", "");
+    openModal("modal-manual-backup", triggerEl);
   }
 
   /* ==========================================================================
@@ -1169,7 +1343,7 @@
     document.getElementById("log-filter-limit").addEventListener("change", loadLogs);
     document.getElementById("log-filter-search").addEventListener("input", renderLogs);
 
-    document.getElementById("btn-refresh-admin").addEventListener("click", loadAdmin);
+    document.getElementById("btn-refresh-admin").addEventListener("click", () => loadAdmin(true));
 
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
@@ -1183,6 +1357,9 @@
       if (action === "backup") runBackupForHost(btn.dataset.host, btn);
       if (action === "edit-targets") openEditTargetsModal(btn.dataset.host, btn);
       if (action === "open-prune") openPruneModal(btn.dataset.host, btn);
+      if (action === "open-manual-backup") openManualBackupModal(btn.dataset.host, btn);
+      if (action === "open-pin") openPinModal(btn.dataset.backup, btn);
+      if (action === "unpin") unpinBackup(btn.dataset.backup, btn);
       if (action === "open-restore") openRestoreModal(btn.dataset.backup, btn);
       if (action === "maintenance") runMaintenance(btn.dataset.shard, btn);
     });
@@ -1238,10 +1415,13 @@
       }
       submitBtn.disabled = true;
       try {
-        const res = await apiFetch(`/api/backups/${encodeURIComponent(backupId)}/fetch`, {
+        let res = await apiFetch(`/api/backups/${encodeURIComponent(backupId)}/fetch`, {
           method: "POST",
           body: JSON.stringify({ subpath, out_dir: outDir }),
         });
+        if (res && res.job_id) {
+          res = await pollJob(res.job_id);
+        }
         const srcLabel = res.source === "LOCAL" ? "caché local (sin costo de descarga)" : "almacenamiento en la nube";
         resEl.textContent = `Completado: archivo recuperado desde ${srcLabel} en ${res.restored_to}`;
         resEl.classList.remove("hidden");
@@ -1282,6 +1462,64 @@
         await Promise.all([loadOverview(true), loadBackups()]);
       } catch (err) {
         setFieldError(["prune-keep-last"], "prune-error", err.message);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    document.getElementById("form-pin").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const backupId = ev.currentTarget.dataset.backupId;
+      const submitBtn = document.getElementById("btn-submit-pin");
+      setFieldError(["pin-reason"], "pin-error", "");
+      const reason = document.getElementById("pin-reason").value.trim();
+      if (!reason) {
+        setFieldError(["pin-reason"], "pin-error", "Ingresá una etiqueta o motivo.");
+        document.getElementById("pin-reason").focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        await apiFetch(`/api/backups/${encodeURIComponent(backupId)}/pin`, {
+          method: "POST",
+          body: JSON.stringify({ reason }),
+        });
+        toast(`Copia congelada (${reason}).`, "ok");
+        closeModal("modal-pin");
+        await loadBackups();
+      } catch (err) {
+        setFieldError(["pin-reason"], "pin-error", err.message);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    document.getElementById("form-manual-backup").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const hostId = ev.currentTarget.dataset.hostId;
+      const submitBtn = document.getElementById("btn-submit-manual-backup");
+      const resEl = document.getElementById("manual-backup-result");
+      resEl.classList.add("hidden");
+      setFieldError(["manual-backup-shard", "manual-backup-pin"], "manual-backup-error", "");
+      const shardId = document.getElementById("manual-backup-shard").value;
+      const pinReason = document.getElementById("manual-backup-pin").value.trim();
+      const payload = { shard_id: shardId || null, pin_reason: pinReason || null };
+      submitBtn.disabled = true;
+      try {
+        let res = await apiFetch(`/api/hosts/${encodeURIComponent(hostId)}/backup`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (res && res.job_id) {
+          res = await pollJob(res.job_id);
+        }
+        const pinText = res.pinned ? ` y congelada (${res.pin_reason})` : "";
+        resEl.textContent = `Completado en ${res.shard_id || shardId} (${formatBytes(res.size_bytes)})${pinText}.`;
+        resEl.classList.remove("hidden");
+        toast(`Copia manual completada en ${hostId}.`, res.status === "LOCAL_AND_CLOUD" ? "ok" : "warn");
+        await Promise.all([loadOverview(true), loadBackups(), loadLogs()]);
+      } catch (err) {
+        setFieldError(["manual-backup-shard", "manual-backup-pin"], "manual-backup-error", err.message);
       } finally {
         submitBtn.disabled = false;
       }

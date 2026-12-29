@@ -23,6 +23,7 @@ from backup_core.config import (
     DbTargetConfig,
     load_shard_config,
     validate_identifier,
+    validate_pin_label,
 )
 from backup_core.alerts import log_event, read_recent_logs, send_alert
 from backup_core.collector import collect_host_backup
@@ -77,12 +78,66 @@ def _read_password(password_stdin: bool) -> str:
     return typer.prompt("Kopia repository password", hide_input=True)
 
 
+def pin_backup_by_id(
+    settings: AppSettings,
+    catalog: CatalogDB,
+    backup_id: str,
+    reason: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, object]:
+    """Freeze a backup indefinitely (in Kopia if replicated, plus local SQLite catalog)."""
+    safe_reason = validate_pin_label(reason)
+    row = catalog.get_backup(backup_id)
+    if not row:
+        raise KeyError(f"Backup not found: {backup_id}")
+
+    if row.get("kopia_snapshot_id"):
+        shard_cfg = load_shard_config(settings, row["shard_id"])
+        KopiaDriver().pin_snapshot(shard_cfg, str(row["kopia_snapshot_id"]), safe_reason)
+
+    catalog.set_backup_pin(backup_id, pinned=True, pin_reason=safe_reason, pinned_by=actor)
+    return {
+        "backup_id": backup_id,
+        "pinned": True,
+        "pin_reason": safe_reason,
+        "pinned_by": actor,
+    }
+
+
+def unpin_backup_by_id(
+    settings: AppSettings,
+    catalog: CatalogDB,
+    backup_id: str,
+) -> dict[str, object]:
+    """Remove indefinite freeze pin from a backup (in Kopia and SQLite catalog)."""
+    row = catalog.get_backup(backup_id)
+    if not row:
+        raise KeyError(f"Backup not found: {backup_id}")
+
+    if row.get("pinned") and row.get("kopia_snapshot_id") and row.get("pin_reason"):
+        shard_cfg = load_shard_config(settings, row["shard_id"])
+        KopiaDriver().unpin_snapshot(
+            shard_cfg,
+            str(row["kopia_snapshot_id"]),
+            str(row["pin_reason"]),
+        )
+
+    catalog.set_backup_pin(backup_id, pinned=False)
+    return {"backup_id": backup_id, "pinned": False}
+
+
 def execute_host_backup(
     settings: AppSettings,
     catalog: CatalogDB,
     host_id: str,
+    *,
+    include_inventory: bool = True,
+    shard_override: str | None = None,
+    pin_reason: str | None = None,
 ) -> dict[str, object]:
     """Run full backup pipeline for a single ACTIVE host: local snapshot -> Kopia -> catalog."""
+    safe_pin = validate_pin_label(pin_reason) if pin_reason else None
     row = catalog.get_host(host_id)
     if not row:
         raise KeyError(f"Host not found: {host_id}")
@@ -90,7 +145,8 @@ def execute_host_backup(
         raise RuntimeError(f"Host {host_id} is {row['status']}; verify-host must succeed first")
 
     host_cfg = decrypt_host_config(Path(row["config_enc_path"]), settings.age_key_path)
-    shard_cfg = load_shard_config(settings, host_cfg.shard_id)
+    effective_shard_id = shard_override or host_cfg.shard_id
+    shard_cfg = load_shard_config(settings, effective_shard_id)
     store = build_local_store(settings)
     kopia = KopiaDriver()
 
@@ -131,8 +187,10 @@ def execute_host_backup(
             shard_cfg,
             local_path,
             tags={"host_id": host_id, "backup_id": backup_id, "shard": shard_cfg.shard_id},
+            override_source=f"backup-core@{host_id}:/",
         )
-        kopia.backup_inventory(shard_cfg, settings.config_dir / "hosts")
+        if include_inventory:
+            kopia.backup_inventory(shard_cfg, settings.config_dir / "hosts")
     except Exception as exc:  # noqa: BLE001
         status = "LOCAL_ONLY_PENDING_CLOUD"
         err_msg = str(exc)
@@ -172,13 +230,32 @@ def execute_host_backup(
             catalog=catalog,
             extra={"size_bytes": size_bytes, "status": status},
         )
+    pin_error: str | None = None
+    if safe_pin:
+        try:
+            pin_backup_by_id(settings, catalog, backup_id, safe_pin, actor="backup-run")
+        except Exception as exc:  # noqa: BLE001
+            pin_error = str(exc)
+            log_event(
+                settings,
+                level="WARNING",
+                event="BACKUP_PIN_FAILED",
+                message=f"Backup completed for {host_id} but pinning failed: {exc}",
+                host_id=host_id,
+                backup_id=backup_id,
+            )
+
     return {
         "backup_id": backup_id,
         "host_id": host_id,
+        "shard_id": shard_cfg.shard_id,
         "status": status,
         "local_snapshot_path": str(local_path),
         "kopia_snapshot_id": kopia_snap_id,
         "size_bytes": size_bytes,
+        "pinned": bool(safe_pin and not pin_error),
+        "pin_reason": safe_pin if (safe_pin and not pin_error) else None,
+        "pin_error": pin_error,
         "error": err_msg,
     }
 
@@ -394,6 +471,12 @@ def logs_cmd(
 def run_backup_cmd(
     host: Optional[str] = typer.Option(None, "--host", help="Single host_id to back up"),
     all_hosts: bool = typer.Option(False, "--all", help="Back up all ACTIVE hosts concurrently"),
+    shard: Optional[str] = typer.Option(
+        None, "--shard", help="Override target shard_id for manual/incident copy (use with --host)"
+    ),
+    pin_reason: Optional[str] = typer.Option(
+        None, "--pin-reason", help="Freeze snapshot indefinitely with this label (use with --host)"
+    ),
     max_concurrent: Optional[int] = typer.Option(None, "--max-concurrent"),
     max_per_group: Optional[int] = typer.Option(None, "--max-per-group"),
 ) -> None:
@@ -402,24 +485,66 @@ def run_backup_cmd(
     catalog = CatalogDB(settings.db_path)
     if not host and not all_hosts:
         raise typer.BadParameter("Specify --host <host_id> or --all")
+    if all_hosts and (shard or pin_reason):
+        raise typer.BadParameter("--shard and --pin-reason can only be used with --host")
 
     if host:
-        res = execute_host_backup(settings, catalog, host)
+        if shard:
+            validate_identifier(shard, "shard_id")
+        if pin_reason:
+            validate_pin_label(pin_reason)
+        res = execute_host_backup(
+            settings,
+            catalog,
+            host,
+            shard_override=shard,
+            pin_reason=pin_reason,
+        )
         typer.echo(json.dumps(res, indent=2))
         if res["status"] == "LOCAL_ONLY_PENDING_CLOUD":
             raise typer.Exit(code=2)
         return
 
     hosts = catalog.list_hosts(status="ACTIVE")
+    host_shards = {h["host_id"]: h["shard_id"] for h in hosts}
     scheduler = BackupScheduler(
         max_concurrent_jobs=max_concurrent or settings.max_concurrent_jobs,
         max_per_group=max_per_group or settings.max_per_group,
     )
     jobs = [
-        (h["host_id"], h["group_id"], lambda hid=h["host_id"]: execute_host_backup(settings, catalog, hid))
+        (
+            h["host_id"],
+            h["group_id"],
+            lambda hid=h["host_id"]: execute_host_backup(
+                settings, catalog, hid, include_inventory=False
+            ),
+        )
         for h in hosts
     ]
     outcomes = asyncio.run(scheduler.run_batch(jobs))
+
+    shards_to_snapshot = {
+        host_shards[o.host_id]
+        for o in outcomes
+        if o.error is None
+        and isinstance(o.result, dict)
+        and o.result.get("status") == "LOCAL_AND_CLOUD"
+        and o.host_id in host_shards
+    }
+    kopia = KopiaDriver()
+    for shard_id in sorted(shards_to_snapshot):
+        try:
+            shard_cfg = load_shard_config(settings, shard_id)
+            kopia.backup_inventory(shard_cfg, settings.config_dir / "hosts")
+        except Exception as exc:  # noqa: BLE001
+            log_event(
+                settings,
+                level="WARNING",
+                event="INVENTORY_BACKUP_FAILED",
+                message=f"Failed to snapshot inventory for shard {shard_id}: {exc}",
+                extra={"shard_id": shard_id},
+            )
+
     typer.echo(json.dumps([o.__dict__ for o in outcomes], indent=2, default=str))
     if any(o.error for o in outcomes):
         raise typer.Exit(code=1)
@@ -443,8 +568,10 @@ def prune_local_cmd(
     catalog = CatalogDB(settings.db_path)
     store = build_local_store(settings)
 
-    local_rows = catalog.list_local_backups_for_host(host)
-    to_prune = local_rows[keep_last:]
+    all_local = catalog.list_local_backups_for_host(host, exclude_pinned=False)
+    unpinned_rows = catalog.list_local_backups_for_host(host, exclude_pinned=True)
+    skipped_pinned = len(all_local) - len(unpinned_rows)
+    to_prune = unpinned_rows[keep_last:]
     pruned_ids: list[str] = []
     for row in to_prune:
         snap_id = row["local_snapshot_id"]
@@ -452,7 +579,39 @@ def prune_local_cmd(
             store.delete_snapshot(host, snap_id)
         catalog.mark_backup_cloud_only(row["backup_id"])
         pruned_ids.append(row["backup_id"])
-    typer.echo(json.dumps({"host_id": host, "pruned_to_cloud_only": pruned_ids}, indent=2))
+    typer.echo(
+        json.dumps(
+            {
+                "host_id": host,
+                "pruned_to_cloud_only": pruned_ids,
+                "skipped_pinned": skipped_pinned,
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("pin-backup")
+def pin_backup_cmd(
+    backup_id: str = typer.Argument(...),
+    reason: str = typer.Option(..., "--reason", help="Pin label (e.g. incidente-2026-01)"),
+) -> None:
+    """Freeze a backup indefinitely so retention and prune-local will not remove it."""
+    settings = AppSettings()
+    catalog = CatalogDB(settings.db_path)
+    res = pin_backup_by_id(settings, catalog, backup_id, reason, actor="cli")
+    typer.echo(json.dumps(res, indent=2))
+
+
+@app.command("unpin-backup")
+def unpin_backup_cmd(
+    backup_id: str = typer.Argument(...),
+) -> None:
+    """Remove an indefinite freeze pin from a backup."""
+    settings = AppSettings()
+    catalog = CatalogDB(settings.db_path)
+    res = unpin_backup_by_id(settings, catalog, backup_id)
+    typer.echo(json.dumps(res, indent=2))
 
 
 @app.command("fetch")
@@ -485,4 +644,12 @@ def serve_api_cmd(
     port: int = typer.Option(8000, "--port"),
 ) -> None:
     """Start the FastAPI + Entra SAML RBAC control plane API."""
-    uvicorn.run("backup_core.api.app:create_app", factory=True, host=host, port=port)
+    settings = AppSettings()
+    uvicorn.run(
+        "backup_core.api.app:create_app",
+        factory=True,
+        host=host,
+        port=port,
+        proxy_headers=True,
+        forwarded_allow_ips=settings.trusted_proxy_ips,
+    )
