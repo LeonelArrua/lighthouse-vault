@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from backup_core.api.rbac import (
@@ -27,6 +27,8 @@ from backup_core.config import (
     load_shard_config,
     validate_paths_within_roots,
 )
+from backup_core.alerts import read_recent_logs
+from backup_core.health import check_all_hosts_health
 from backup_core.kopia_driver import KopiaDriver
 from backup_core.secrets import decrypt_host_config, encrypt_host_config
 
@@ -57,6 +59,137 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/api/health/fleet")
+    def api_fleet_health(
+        max_age_hours: float = 24.0,
+        skip_ssh: bool = False,
+        user: SessionUser = Depends(require_role("viewer")),
+        cat: CatalogDB = Depends(get_catalog_dep),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        summary = check_all_hosts_health(
+            cfg,
+            cat,
+            max_backup_age_hours=max_age_hours,
+            skip_ssh=skip_ssh,
+        )
+        summary["actor"] = user.upn
+        return summary
+
+    @app.get("/api/logs")
+    def api_logs(
+        limit: int = 50,
+        host_id: str | None = None,
+        level: str | None = None,
+        user: SessionUser = Depends(require_role("viewer")),
+        cfg: AppSettings = Depends(get_settings_dep),
+    ) -> dict[str, Any]:
+        return {
+            "actor": user.upn,
+            "entries": read_recent_logs(cfg, limit=limit, host_id=host_id, level=level),
+        }
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    def dashboard_page() -> str:
+        return """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lighthouse Vault — Fleet Health</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 2rem; }
+    h1 { margin: 0 0 0.25rem; font-size: 1.5rem; }
+    .sub { color: #8b949e; margin-bottom: 1.5rem; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem; }
+    .card .label { color: #8b949e; font-size: 0.85rem; }
+    .card .val { font-size: 1.5rem; font-weight: 600; margin-top: 0.25rem; }
+    table { width: 100%; border-collapse: collapse; background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }
+    th, td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid #30363d; font-size: 0.9rem; }
+    th { color: #8b949e; font-weight: 500; }
+    .badge { padding: 0.2rem 0.5rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+    .HEALTHY { background: #1f6f3b; color: #aff5b4; }
+    .DEGRADED { background: #6e4f00; color: #f8e3a1; }
+    .DOWN { background: #6e1a1a; color: #ffdcd7; }
+    button { background: #238636; color: #fff; border: 0; border-radius: 6px; padding: 0.5rem 0.9rem; cursor: pointer; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div>
+      <h1>Lighthouse Vault — Fleet Health</h1>
+      <div class="sub" id="updated">Loading fleet status…</div>
+    </div>
+    <button onclick="loadHealth()">Refresh Probes</button>
+  </div>
+  <div class="cards" id="cards"></div>
+  <table>
+    <thead>
+      <tr>
+        <th>Host</th><th>Health</th><th>SSH</th><th>Last Backup</th><th>Status</th><th>Data Backed Up</th><th>Backups</th><th>Notes</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <h2 style="margin:1.75rem 0 0.75rem;font-size:1.1rem;">Recent Logs &amp; Alerts</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th><th>Level</th><th>Event</th><th>Host</th><th>Message</th>
+      </tr>
+    </thead>
+    <tbody id="logs"></tbody>
+  </table>
+  <script>
+    async function loadHealth() {
+      const [res, logRes] = await Promise.all([
+        fetch('/api/health/fleet'),
+        fetch('/api/logs?limit=25'),
+      ]);
+      if (!res.ok) {
+        document.getElementById('updated').textContent = 'Sign in via /saml/login to view fleet health (HTTP ' + res.status + ')';
+        return;
+      }
+      const d = await res.json();
+      document.getElementById('updated').textContent = 'Checked at ' + d.checked_at;
+      document.getElementById('cards').innerHTML = `
+        <div class="card"><div class="label">Total Hosts</div><div class="val">${d.total_hosts}</div></div>
+        <div class="card"><div class="label">Healthy</div><div class="val">${d.healthy}</div></div>
+        <div class="card"><div class="label">Degraded</div><div class="val">${d.degraded}</div></div>
+        <div class="card"><div class="label">Down</div><div class="val">${d.down}</div></div>
+        <div class="card"><div class="label">Total Backed Up</div><div class="val">${d.total_backed_up_human}</div></div>
+      `;
+      document.getElementById('rows').innerHTML = d.hosts.map(h => `
+        <tr>
+          <td><strong>${h.host_id}</strong><br><span style="color:#8b949e;font-size:0.8rem;">${h.address}</span></td>
+          <td><span class="badge ${h.health}">${h.health}</span></td>
+          <td>${h.ssh_up === true ? 'UP (' + h.ssh_latency_ms + ' ms)' : (h.ssh_up === false ? 'DOWN' : 'SKIPPED')}</td>
+          <td>${h.last_backup_at ? h.last_backup_at + ' (' + h.last_backup_age_hours + 'h ago)' : '—'}</td>
+          <td>${h.last_backup_status || '—'}</td>
+          <td><strong>${h.total_backed_up_human}</strong><br><span style="color:#8b949e;font-size:0.8rem;">${h.total_backed_up_gb} GB</span></td>
+          <td>${h.total_backups}</td>
+          <td style="color:#8b949e;">${h.reasons.join('; ') || 'OK'}</td>
+        </tr>
+      `).join('');
+      if (logRes.ok) {
+        const ld = await logRes.json();
+        document.getElementById('logs').innerHTML = ld.entries.map(e => `
+          <tr>
+            <td style="white-space:nowrap;color:#8b949e;">${e.timestamp}</td>
+            <td><span class="badge ${e.level === 'ERROR' ? 'DOWN' : (e.level === 'WARNING' ? 'DEGRADED' : 'HEALTHY')}">${e.level}</span></td>
+            <td>${e.event}</td>
+            <td>${e.host_id || '—'}</td>
+            <td>${e.message}</td>
+          </tr>
+        `).join('') || '<tr><td colspan="5" style="color:#8b949e;">No log entries yet.</td></tr>';
+      }
+    }
+    loadHealth();
+  </script>
+</body>
+</html>"""
 
     @app.get("/saml/metadata")
     def saml_metadata(request: Request) -> Response:

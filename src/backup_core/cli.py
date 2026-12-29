@@ -23,7 +23,9 @@ from backup_core.config import (
     DbTargetConfig,
     load_shard_config,
 )
+from backup_core.alerts import log_event, read_recent_logs, send_alert
 from backup_core.collector import collect_host_backup
+from backup_core.health import check_all_hosts_health, probe_host_health
 from backup_core.kopia_driver import KopiaDriver
 from backup_core.local_store import build_local_store
 from backup_core.onboarding import add_host as do_add_host
@@ -97,7 +99,28 @@ def execute_host_backup(
     backup_id = f"{host_id}-{ts_tag}-{suffix}"
     local_snapshot_id = f"snap-{ts_tag}-{suffix}"
 
-    local_path, size_bytes = collect_host_backup(settings, store, host_cfg, local_snapshot_id)
+    log_event(
+        settings,
+        level="INFO",
+        event="BACKUP_STARTED",
+        message=f"Starting backup for {host_id}",
+        host_id=host_id,
+        backup_id=backup_id,
+    )
+
+    try:
+        local_path, size_bytes = collect_host_backup(settings, store, host_cfg, local_snapshot_id)
+    except Exception as exc:  # noqa: BLE001
+        send_alert(
+            settings,
+            severity="ERROR",
+            title="Backup collection failed",
+            message=f"Failed to collect backup for {host_id}: {exc}",
+            host_id=host_id,
+            backup_id=backup_id,
+            catalog=catalog,
+        )
+        raise
 
     kopia_snap_id: str | None = None
     status = "LOCAL_AND_CLOUD"
@@ -127,6 +150,27 @@ def execute_host_backup(
         finished_at=finished_at,
         error_message=err_msg,
     )
+    if status == "LOCAL_AND_CLOUD":
+        log_event(
+            settings,
+            level="INFO",
+            event="BACKUP_COMPLETED",
+            message=f"Backup completed ({size_bytes} bytes) and replicated to Kopia",
+            host_id=host_id,
+            backup_id=backup_id,
+            extra={"size_bytes": size_bytes, "kopia_snapshot_id": kopia_snap_id, "status": status},
+        )
+    else:
+        send_alert(
+            settings,
+            severity="WARNING",
+            title="Backup cloud replication failed",
+            message=f"Local snapshot saved for {host_id}, but Kopia upload failed: {err_msg}",
+            host_id=host_id,
+            backup_id=backup_id,
+            catalog=catalog,
+            extra={"size_bytes": size_bytes, "status": status},
+        )
     return {
         "backup_id": backup_id,
         "host_id": host_id,
@@ -274,6 +318,72 @@ def verify_host_cmd(host_id: str = typer.Argument(...)) -> None:
     catalog = CatalogDB(settings.db_path)
     res = do_verify_host(settings, catalog, host_id)
     typer.echo(json.dumps(res.__dict__, indent=2))
+
+
+@app.command("check-health")
+def check_health_cmd(
+    host: Optional[str] = typer.Option(None, "--host", help="Single host_id to probe"),
+    max_age_hours: float = typer.Option(24.0, "--max-age-hours", help="Max allowed backup age in hours"),
+    skip_ssh: bool = typer.Option(False, "--skip-ssh", help="Skip live SSH probe and inspect catalog only"),
+    alert: bool = typer.Option(False, "--alert", help="Emit structured alert/webhook for DOWN or DEGRADED hosts"),
+) -> None:
+    """Check host SSH uptime, backup freshness/status, and backed-up storage totals."""
+    settings = AppSettings()
+    catalog = CatalogDB(settings.db_path)
+    if host:
+        res = probe_host_health(
+            settings,
+            catalog,
+            host,
+            max_backup_age_hours=max_age_hours,
+            skip_ssh=skip_ssh,
+        )
+        if alert and res.health != "HEALTHY":
+            send_alert(
+                settings,
+                severity="ERROR" if res.health == "DOWN" else "WARNING",
+                title=f"Host {host} is {res.health}",
+                message="; ".join(res.reasons) or "health probe failed",
+                host_id=host,
+                catalog=catalog,
+            )
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+        if res.health != "HEALTHY":
+            raise typer.Exit(code=1)
+        return
+
+    summary = check_all_hosts_health(
+        settings,
+        catalog,
+        max_backup_age_hours=max_age_hours,
+        skip_ssh=skip_ssh,
+    )
+    if alert:
+        for h in summary["hosts"]:
+            if h["health"] != "HEALTHY":
+                send_alert(
+                    settings,
+                    severity="ERROR" if h["health"] == "DOWN" else "WARNING",
+                    title=f"Host {h['host_id']} is {h['health']}",
+                    message="; ".join(h["reasons"]) or "health probe failed",
+                    host_id=h["host_id"],
+                    catalog=catalog,
+                )
+    typer.echo(json.dumps(summary, indent=2))
+    if summary["down"] > 0 or summary["degraded"] > 0:
+        raise typer.Exit(code=1)
+
+
+@app.command("logs")
+def logs_cmd(
+    limit: int = typer.Option(50, "--limit", help="Max number of log entries to return"),
+    host: Optional[str] = typer.Option(None, "--host", help="Filter logs by host_id"),
+    level: Optional[str] = typer.Option(None, "--level", help="Filter logs by level (INFO, WARNING, ERROR)"),
+) -> None:
+    """Display recent structured JSON backup and alert logs."""
+    settings = AppSettings()
+    entries = read_recent_logs(settings, limit=limit, host_id=host, level=level)
+    typer.echo(json.dumps(entries, indent=2))
 
 
 @app.command("run-backup")
