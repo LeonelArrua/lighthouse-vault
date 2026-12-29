@@ -97,51 +97,165 @@ def create_app(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Lighthouse Vault — Fleet Health</title>
+  <title>LIGHTHOUSE-VAULT // CONSOLE</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 2rem; }
-    h1 { margin: 0 0 0.25rem; font-size: 1.5rem; }
-    .sub { color: #8b949e; margin-bottom: 1.5rem; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
-    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem; }
-    .card .label { color: #8b949e; font-size: 0.85rem; }
-    .card .val { font-size: 1.5rem; font-weight: 600; margin-top: 0.25rem; }
-    table { width: 100%; border-collapse: collapse; background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }
-    th, td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid #30363d; font-size: 0.9rem; }
-    th { color: #8b949e; font-weight: 500; }
-    .badge { padding: 0.2rem 0.5rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-    .HEALTHY { background: #1f6f3b; color: #aff5b4; }
-    .DEGRADED { background: #6e4f00; color: #f8e3a1; }
-    .DOWN { background: #6e1a1a; color: #ffdcd7; }
-    button { background: #238636; color: #fff; border: 0; border-radius: 6px; padding: 0.5rem 0.9rem; cursor: pointer; font-weight: 600; }
+    :root {
+      --bg: #0c0f0d;
+      --panel: #121714;
+      --border: #4a3f28;
+      --brass: #d8a64e;
+      --brass-dim: #8c6b31;
+      --green: #64e386;
+      --amber: #f0b44c;
+      --red: #ff6b61;
+      --ink: #e9e2cf;
+      --muted: #8b8673;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "IBM Plex Mono", "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--bg);
+      color: var(--ink);
+      margin: 0;
+      padding: 1.5rem;
+      line-height: 1.4;
+      font-size: 13px;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px,
+        rgba(0, 0, 0, 0) 2px,
+        rgba(0, 0, 0, 0.14) 3px
+      );
+      z-index: 999;
+    }
+    .frame {
+      max-width: 1180px;
+      margin: 0 auto;
+      border: 2px solid var(--brass-dim);
+      background: var(--panel);
+      box-shadow: 0 0 0 1px #000 inset, 0 0 28px rgba(216, 166, 78, 0.08);
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 1rem;
+      padding: 0.9rem 1.25rem;
+      background: #171c18;
+      border-bottom: 2px solid var(--brass-dim);
+    }
+    .brand { display: flex; align-items: center; gap: 1rem; }
+    .ascii { color: var(--brass); font-size: 10px; line-height: 1.05; margin: 0; white-space: pre; }
+    h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.12em; color: var(--brass); text-transform: uppercase; }
+    .sub { color: var(--muted); font-size: 11px; margin-top: 0.2rem; }
+    .actions { display: flex; gap: 0.5rem; }
+    button, a.btn {
+      font-family: inherit;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      background: #1d221d;
+      color: var(--brass);
+      border: 1px solid var(--brass-dim);
+      padding: 0.45rem 0.85rem;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button:hover, a.btn:hover { background: var(--brass); color: #0c0f0d; }
+    .section { padding: 1.1rem 1.25rem; border-bottom: 1px solid #2b2920; }
+    .section:last-child { border-bottom: 0; }
+    .sec-title {
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      color: var(--brass);
+      text-transform: uppercase;
+      margin: 0 0 0.8rem;
+    }
+    .sec-title::before { content: "■ "; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.75rem; }
+    .card {
+      border: 1px solid var(--border);
+      background: #0f1310;
+      padding: 0.75rem 0.9rem;
+    }
+    .card .label { font-size: 10px; letter-spacing: 0.1em; color: var(--muted); text-transform: uppercase; }
+    .card .val { font-size: 1.35rem; font-weight: 700; margin-top: 0.25rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+    .card.ok .val { color: var(--green); }
+    .card.warn .val { color: var(--amber); }
+    .card.err .val { color: var(--red); }
+    table { width: 100%; border-collapse: collapse; border: 1px solid var(--border); background: #0f1310; }
+    th, td { padding: 0.6rem 0.75rem; text-align: left; border-bottom: 1px solid #24231c; font-size: 12px; vertical-align: middle; }
+    th { background: #171b16; color: var(--brass); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; }
+    tr:last-child td { border-bottom: 0; }
+    .led { display: inline-block; width: 8px; height: 8px; margin-right: 0.45rem; }
+    .led.HEALTHY, .led.INFO { background: var(--green); box-shadow: 0 0 6px var(--green); }
+    .led.DEGRADED, .led.WARNING { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+    .led.DOWN, .led.ERROR { background: var(--red); box-shadow: 0 0 6px var(--red); }
+    .status-txt.HEALTHY, .status-txt.INFO { color: var(--green); }
+    .status-txt.DEGRADED, .status-txt.WARNING { color: var(--amber); }
+    .status-txt.DOWN, .status-txt.ERROR { color: var(--red); }
+    .bar-wrap { width: 120px; height: 8px; border: 1px solid var(--border); background: #090b0a; margin-top: 0.25rem; }
+    .bar { height: 100%; background: var(--brass); }
+    .muted { color: var(--muted); font-size: 11px; }
+    .footer { padding: 0.65rem 1.25rem; background: #0f1310; border-top: 1px solid #2b2920; color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; }
   </style>
 </head>
 <body>
-  <div style="display:flex;justify-content:space-between;align-items:center;">
-    <div>
-      <h1>Lighthouse Vault — Fleet Health</h1>
-      <div class="sub" id="updated">Loading fleet status…</div>
+  <div class="frame">
+    <div class="topbar">
+      <div class="brand">
+        <pre class="ascii">  /^\\
+  |*|
+ /___\\
+ [===]</pre>
+        <div>
+          <h1>LIGHTHOUSE-VAULT // TELEMETRY CONSOLE</h1>
+          <div class="sub" id="updated">Initializing probe bus…</div>
+        </div>
+      </div>
+      <div class="actions">
+        <a class="btn" href="/saml/login">SAML Login</a>
+        <button onclick="loadHealth()">[ Run Probes ]</button>
+      </div>
     </div>
-    <button onclick="loadHealth()">Refresh Probes</button>
+
+    <div class="section">
+      <div class="sec-title">Fleet Summary</div>
+      <div class="cards" id="cards"></div>
+    </div>
+
+    <div class="section">
+      <div class="sec-title">Monitored Systems &amp; Backed-Up Volume</div>
+      <table>
+        <thead>
+          <tr><th>Node</th><th>State</th><th>SSH Link</th><th>Last Snapshot</th><th>Replication</th><th>Stored Data</th><th>Count</th><th>Notes</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <div class="sec-title">Event Log &amp; Alert Stream</div>
+      <table>
+        <thead>
+          <tr><th>Timestamp (UTC)</th><th>Level</th><th>Event</th><th>Node</th><th>Message</th></tr>
+        </thead>
+        <tbody id="logs"></tbody>
+      </table>
+    </div>
+
+    <div class="footer">
+      <span>KOPIA // SOPS-AGE // S3 OBJECT LOCK</span>
+      <span>SYS: BACKUP-CORE v0.1.0</span>
+    </div>
   </div>
-  <div class="cards" id="cards"></div>
-  <table>
-    <thead>
-      <tr>
-        <th>Host</th><th>Health</th><th>SSH</th><th>Last Backup</th><th>Status</th><th>Data Backed Up</th><th>Backups</th><th>Notes</th>
-      </tr>
-    </thead>
-    <tbody id="rows"></tbody>
-  </table>
-  <h2 style="margin:1.75rem 0 0.75rem;font-size:1.1rem;">Recent Logs &amp; Alerts</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Time</th><th>Level</th><th>Event</th><th>Host</th><th>Message</th>
-      </tr>
-    </thead>
-    <tbody id="logs"></tbody>
-  </table>
   <script>
     async function loadHealth() {
       const [res, logRes] = await Promise.all([
@@ -149,41 +263,44 @@ def create_app(
         fetch('/api/logs?limit=25'),
       ]);
       if (!res.ok) {
-        document.getElementById('updated').textContent = 'Sign in via /saml/login to view fleet health (HTTP ' + res.status + ')';
+        document.getElementById('updated').textContent = 'AUTH REQUIRED — SIGN IN VIA /SAML/LOGIN (HTTP ' + res.status + ')';
         return;
       }
       const d = await res.json();
-      document.getElementById('updated').textContent = 'Checked at ' + d.checked_at;
+      const maxBytes = Math.max(1, ...d.hosts.map(h => h.total_backed_up_bytes || 0));
+      document.getElementById('updated').textContent = 'LAST PROBE: ' + d.checked_at;
       document.getElementById('cards').innerHTML = `
-        <div class="card"><div class="label">Total Hosts</div><div class="val">${d.total_hosts}</div></div>
-        <div class="card"><div class="label">Healthy</div><div class="val">${d.healthy}</div></div>
-        <div class="card"><div class="label">Degraded</div><div class="val">${d.degraded}</div></div>
-        <div class="card"><div class="label">Down</div><div class="val">${d.down}</div></div>
-        <div class="card"><div class="label">Total Backed Up</div><div class="val">${d.total_backed_up_human}</div></div>
+        <div class="card"><div class="label">Total Nodes</div><div class="val">${d.total_hosts}</div></div>
+        <div class="card ok"><div class="label">Healthy</div><div class="val">${d.healthy}</div></div>
+        <div class="card warn"><div class="label">Degraded</div><div class="val">${d.degraded}</div></div>
+        <div class="card err"><div class="label">Down</div><div class="val">${d.down}</div></div>
+        <div class="card"><div class="label">Vault Volume</div><div class="val">${d.total_backed_up_human}</div></div>
       `;
-      document.getElementById('rows').innerHTML = d.hosts.map(h => `
+      document.getElementById('rows').innerHTML = d.hosts.map(h => {
+        const pct = Math.max(2, Math.round(((h.total_backed_up_bytes || 0) / maxBytes) * 100));
+        return `
         <tr>
-          <td><strong>${h.host_id}</strong><br><span style="color:#8b949e;font-size:0.8rem;">${h.address}</span></td>
-          <td><span class="badge ${h.health}">${h.health}</span></td>
-          <td>${h.ssh_up === true ? 'UP (' + h.ssh_latency_ms + ' ms)' : (h.ssh_up === false ? 'DOWN' : 'SKIPPED')}</td>
-          <td>${h.last_backup_at ? h.last_backup_at + ' (' + h.last_backup_age_hours + 'h ago)' : '—'}</td>
+          <td><strong>${h.host_id}</strong><br><span class="muted">${h.address}</span></td>
+          <td><span class="led ${h.health}"></span><span class="status-txt ${h.health}">${h.health}</span></td>
+          <td>${h.ssh_up === true ? 'UP · ' + h.ssh_latency_ms + 'ms' : (h.ssh_up === false ? 'DOWN' : 'SKIPPED')}</td>
+          <td>${h.last_backup_at ? h.last_backup_at + '<br><span class="muted">' + h.last_backup_age_hours + 'h ago</span>' : '—'}</td>
           <td>${h.last_backup_status || '—'}</td>
-          <td><strong>${h.total_backed_up_human}</strong><br><span style="color:#8b949e;font-size:0.8rem;">${h.total_backed_up_gb} GB</span></td>
+          <td><strong>${h.total_backed_up_human}</strong> <span class="muted">(${h.total_backed_up_gb} GB)</span><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div></td>
           <td>${h.total_backups}</td>
-          <td style="color:#8b949e;">${h.reasons.join('; ') || 'OK'}</td>
-        </tr>
-      `).join('');
+          <td class="muted">${h.reasons.join('; ') || 'OK'}</td>
+        </tr>`;
+      }).join('');
       if (logRes.ok) {
         const ld = await logRes.json();
         document.getElementById('logs').innerHTML = ld.entries.map(e => `
           <tr>
-            <td style="white-space:nowrap;color:#8b949e;">${e.timestamp}</td>
-            <td><span class="badge ${e.level === 'ERROR' ? 'DOWN' : (e.level === 'WARNING' ? 'DEGRADED' : 'HEALTHY')}">${e.level}</span></td>
+            <td class="muted" style="white-space:nowrap;">${e.timestamp}</td>
+            <td><span class="led ${e.level}"></span><span class="status-txt ${e.level}">${e.level}</span></td>
             <td>${e.event}</td>
             <td>${e.host_id || '—'}</td>
             <td>${e.message}</td>
           </tr>
-        `).join('') || '<tr><td colspan="5" style="color:#8b949e;">No log entries yet.</td></tr>';
+        `).join('') || '<tr><td colspan="5" class="muted">No log entries recorded.</td></tr>';
       }
     }
     loadHealth();
